@@ -103,7 +103,7 @@ try {
     Wait-Health 'live' 200 'live'
     Wait-Health 'ready' 200 'ready'
     Compose @('run','--rm','--no-deps','migrate')
-    Assert ((Admin-Sql 'SELECT count(*) FROM holotes._sqlx_migrations').Trim() -eq '1') 'Migration history differs after retry'
+    Assert ((Admin-Sql 'SELECT count(*) FROM holotes._sqlx_migrations').Trim() -eq '2') 'Migration history differs after retry'
     Admin-Sql 'SHOW server_version'
     $marker = (Admin-Sql 'SELECT initialized_at FROM holotes.system_metadata').Trim()
     $server = (Compose @('ps','-q','server')).Trim()
@@ -122,9 +122,9 @@ try {
     }
     $denied = & $Docker @prefix @compose exec -T db sh -ec 'PGPASSWORD="$HOLOTES_DB_RUNTIME_PASSWORD" exec psql -X -h 127.0.0.1 -U holotes_runtime -d holotes_dev -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$1"' sh 'CREATE TABLE holotes.forbidden (id integer)' 2>&1
     Assert ($LASTEXITCODE -ne 0 -and ($denied -join ' ') -match '42501') 'Runtime DDL did not yield insufficient_privilege'
-    Admin-Sql 'UPDATE holotes.system_metadata SET schema_version=2'
+    Admin-Sql 'UPDATE holotes.system_metadata SET schema_version=99'
     Wait-Health 'ready' 503 'schema_incompatible'
-    Admin-Sql 'UPDATE holotes.system_metadata SET schema_version=1'
+    Admin-Sql 'UPDATE holotes.system_metadata SET schema_version=2'
     Wait-Health 'ready' 200 'ready'
     Compose @('stop','db')
     Wait-Health 'live' 200 'live'
@@ -161,7 +161,7 @@ try {
     if ($Rebuild) {
         $image = "${project}:local"
         $expectedHash = (Engine @('run','--rm','--network','none','--entrypoint','sha256sum',$image,'/usr/local/bin/holotes-server')).Trim()
-        Engine @('build','--no-cache','-t',$image,$root)
+        Engine @('build','--no-cache','-t',$image,'-f',(Join-Path $root 'Dockerfile'),(Split-Path $root))
         $rebuiltHash = (Engine @('run','--rm','--network','none','--entrypoint','sha256sum',$image,'/usr/local/bin/holotes-server')).Trim()
         Assert ($expectedHash -eq $rebuiltHash) 'Release binary hash differs after a clean rebuild'
         Write-Output "Reproducible release executable: $rebuiltHash"

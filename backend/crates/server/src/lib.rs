@@ -1,4 +1,6 @@
 pub mod config;
+pub mod identity;
+pub mod password;
 
 use axum::{
     Json, Router,
@@ -61,14 +63,26 @@ impl IntoResponse for ApiError {
 }
 
 pub fn public_router(config: &HttpConfig, probe: Arc<dyn ReadinessProbe>) -> Router {
+    protect(health_router(probe), config)
+}
+
+pub fn product_router(
+    config: &HttpConfig,
+    probe: Arc<dyn ReadinessProbe>,
+    identity: identity::Identity,
+) -> Router {
     protect(
-        Router::new()
-            .route("/health/live", get(live))
-            .route("/health/ready", get(ready))
-            .fallback(|| async { ApiError::NotFound })
-            .with_state(probe),
+        health_router(probe).nest("/api/v1", identity::routes(identity)),
         config,
     )
+}
+
+fn health_router(probe: Arc<dyn ReadinessProbe>) -> Router {
+    Router::new()
+        .route("/health/live", get(live))
+        .route("/health/ready", get(ready))
+        .fallback(|| async { ApiError::NotFound })
+        .with_state(probe)
 }
 
 pub fn internal_router(config: &HttpConfig) -> Router {
@@ -92,6 +106,7 @@ async fn request_id(mut request: Request, next: Next) -> Response {
     let id = uuid::Uuid::new_v4().simple();
     let header = HeaderValue::from_str(&id.to_string()).expect("hex UUID is a valid header");
     request.headers_mut().insert("x-request-id", header.clone());
+    let api = request.uri().path().starts_with("/api/");
     let start = Instant::now();
     // Log only server-controlled fields. Paths, headers, bodies and DB options are excluded.
     let mut response = async move {
@@ -106,6 +121,12 @@ async fn request_id(mut request: Request, next: Next) -> Response {
     .instrument(tracing::info_span!("http_request", request_id = %id))
     .await;
     response.headers_mut().insert("x-request-id", header);
+    if api {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+    }
     response
 }
 

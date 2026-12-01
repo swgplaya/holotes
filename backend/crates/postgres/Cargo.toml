@@ -11,5 +11,7 @@ workspace = true
 
 [dependencies]
 holotes-application.workspace = true
+holotes-domain.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
+uuid.workspace = true

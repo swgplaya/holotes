@@ -11,3 +11,5 @@ workspace = true
 
 [dependencies]
 holotes-domain.workspace = true
+uuid.workspace = true
+serde.workspace = true

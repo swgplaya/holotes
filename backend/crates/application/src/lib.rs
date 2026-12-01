@@ -14,3 +14,4 @@ pub trait ReadinessProbe: Send + Sync {
     fn check(&self) -> Pin<Box<dyn Future<Output = ReadinessResult> + Send + '_>>;
 }
 pub use holotes_domain::SchemaVersion as Version;
+pub mod identity;

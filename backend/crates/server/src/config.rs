@@ -1,3 +1,4 @@
+use holotes_application::identity::SessionPolicy;
 use holotes_postgres::{DatabaseConfig, DatabaseRole, DatabaseTls};
 use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};
 
@@ -23,6 +24,13 @@ pub struct HttpConfig {
 pub struct Config {
     pub database: DatabaseConfig,
     pub http: HttpConfig,
+    pub identity: IdentityConfig,
+}
+
+pub struct IdentityConfig {
+    pub origin: String,
+    pub policy: SessionPolicy,
+    pub parallelism: usize,
 }
 
 impl Config {
@@ -116,7 +124,43 @@ impl Config {
         if readiness_timeout >= request_timeout {
             return Err(ConfigError("HOLOTES_READY_TIMEOUT_MS"));
         }
+        let origin =
+            lookup("HOLOTES_WEB_ORIGIN")?.unwrap_or_else(|| "https://localhost:18080".into());
+        let authority = origin
+            .strip_prefix("https://")
+            .and_then(|value| value.parse::<axum::http::uri::Authority>().ok());
+        if !authority.is_some_and(|value| {
+            !value.host().is_empty()
+                && !value.as_str().contains('@')
+                && value.as_str() == value.as_str().to_ascii_lowercase()
+                && value.port_u16() != Some(443)
+                && value.port_u16() != Some(0)
+        }) {
+            return Err(ConfigError("HOLOTES_WEB_ORIGIN"));
+        }
+        let absolute_seconds = number(
+            &lookup,
+            "HOLOTES_SESSION_ABSOLUTE_SECONDS",
+            43_200_i64,
+            1,
+            604_800,
+        )?;
+        let idle_seconds = number(
+            &lookup,
+            "HOLOTES_SESSION_IDLE_SECONDS",
+            1_800_i64,
+            1,
+            absolute_seconds,
+        )?;
         Ok(Self {
+            identity: IdentityConfig {
+                origin,
+                policy: SessionPolicy {
+                    absolute_seconds,
+                    idle_seconds,
+                },
+                parallelism: number(&lookup, "HOLOTES_ARGON2_PARALLELISM", 2_usize, 1, 8)?,
+            },
             database: DatabaseConfig {
                 host,
                 port,
@@ -179,6 +223,8 @@ mod tests {
         let config = load(&[], DatabaseRole::Runtime).unwrap();
         assert_eq!(config.database.max_connections, 8);
         assert!(config.http.internal.is_none());
+        assert_eq!(config.identity.policy.absolute_seconds, 43_200);
+        assert_eq!(config.identity.policy.idle_seconds, 1_800);
         assert_eq!(
             load(&[], DatabaseRole::Migrator).err(),
             Some(ConfigError("HOLOTES_DB_MIGRATOR_PASSWORD"))
@@ -202,6 +248,11 @@ mod tests {
             ("HOLOTES_READY_TIMEOUT_MS", "5000"),
             ("HOLOTES_INTERNAL_BIND", "0.0.0.0:9090"),
             ("HOLOTES_INTERNAL_BIND", "127.0.0.1:8080"),
+            ("HOLOTES_WEB_ORIGIN", "http://localhost:18080"),
+            ("HOLOTES_WEB_ORIGIN", "https://localhost:18080/path"),
+            ("HOLOTES_WEB_ORIGIN", "https://user@localhost"),
+            ("HOLOTES_SESSION_IDLE_SECONDS", "43201"),
+            ("HOLOTES_ARGON2_PARALLELISM", "0"),
         ] {
             let error = load(&[(key, value)], DatabaseRole::Runtime).err().unwrap();
             assert_eq!(error.0, key);

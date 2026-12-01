@@ -2,7 +2,9 @@ name: holotes-foundation-dev
 
 x-backend: &backend
   image: ${HOLOTES_BACKEND_IMAGE:-holotes-foundation:dev}
-  build: .
+  build:
+    context: ..
+    dockerfile: backend/Dockerfile
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
 

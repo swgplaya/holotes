@@ -15,12 +15,12 @@ holotes-application = { path = "crates/application" }
 holotes-postgres = { path = "crates/postgres" }
 axum = "=0.8.9"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
-sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros"] }
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "uuid"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["limit", "timeout"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 serde = { version = "1", features = ["derive"] }
 
 [workspace.lints.rust]

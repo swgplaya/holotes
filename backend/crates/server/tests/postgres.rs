@@ -7,6 +7,9 @@ use holotes_server::{config::HttpConfig, public_router};
 use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
+#[path = "support/identity.rs"]
+mod identity;
+
 #[tokio::test]
 #[ignore = "requires a freshly bootstrapped disposable loopback PostgreSQL cluster"]
 async fn postgres_foundation() {
@@ -68,7 +71,7 @@ async fn postgres_foundation() {
         .fetch_one(&runtime)
         .await
         .unwrap();
-    assert_eq!(count, 1);
+    assert_eq!(count, 2);
     let version: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(&runtime)
         .await
@@ -84,6 +87,14 @@ async fn postgres_foundation() {
         "UPDATE holotes.system_metadata SET schema_version = 2",
         "DELETE FROM holotes._sqlx_migrations",
         "SET ROLE holotes_migrator",
+        "UPDATE holotes.audit_events SET action='logout'",
+        "DELETE FROM holotes.audit_events",
+        "TRUNCATE holotes.audit_events",
+        "UPDATE holotes.users SET login='renamed'",
+        "DELETE FROM holotes.users",
+        "UPDATE holotes.sessions SET token_hash=decode(repeat('00',32),'hex')",
+        "DELETE FROM holotes.sessions",
+        "INSERT INTO holotes.company_settings(name,time_zone) VALUES ('Test','Europe/Moscow')",
     ] {
         let error = sqlx::query(sql)
             .execute(&runtime)
@@ -98,7 +109,7 @@ async fn postgres_foundation() {
             "{sql}"
         );
     }
-    sqlx::query("UPDATE holotes.system_metadata SET schema_version = 2")
+    sqlx::query("UPDATE holotes.system_metadata SET schema_version = 99")
         .execute(&migration)
         .await
         .unwrap();
@@ -106,7 +117,7 @@ async fn postgres_foundation() {
         response("/health/ready").await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    sqlx::query("UPDATE holotes.system_metadata SET schema_version = 1")
+    sqlx::query("UPDATE holotes.system_metadata SET schema_version = 2")
         .execute(&migration)
         .await
         .unwrap();
@@ -118,4 +129,6 @@ async fn postgres_foundation() {
         response("/health/ready").await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
+    let concurrent_migration = database(DatabaseRole::Migrator).pool(DatabaseRole::Migrator);
+    identity::exercise(&config, runtime, migration, concurrent_migration).await;
 }

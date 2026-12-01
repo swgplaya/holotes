@@ -13,12 +13,12 @@ cargo test --workspace --locked
 cargo build --workspace --release --locked
 ```
 
-See the [README](README.md) to start the Compose stack. On Windows, `pwsh -File infra/test-postgres.ps1 -PgBin <directory>` runs the PostgreSQL integration test against a fresh cluster. With Docker Desktop on Windows, run:
+See the [README](README.md) to start the Compose stack. On Windows, `pwsh -File infra/test-postgres.ps1 -PgBin <directory>` runs the PostgreSQL integration test against a fresh cluster. With Docker Desktop on Windows, run these commands from the repository root:
 
 ```text
-docker --context desktop-linux build --target verify -t holotes-foundation-verify:local .
-docker --context desktop-linux build --target msrv .
-pwsh -File infra/test-compose.ps1 -VerifyImage holotes-foundation-verify:local -Rebuild
+docker --context desktop-linux build --target verify -t holotes-foundation-verify:local -f backend/Dockerfile .
+docker --context desktop-linux build --target msrv -f backend/Dockerfile .
+pwsh -File backend/infra/test-compose.ps1 -VerifyImage holotes-foundation-verify:local -Rebuild
 ```
 
 ## Legacy comparison

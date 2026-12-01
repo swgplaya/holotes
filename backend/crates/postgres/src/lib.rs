@@ -133,3 +133,4 @@ async fn check_schema(pool: &PgPool) -> ReadinessResult {
     }
     Ok(Version(version))
 }
+pub mod identity;
