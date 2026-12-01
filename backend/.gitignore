@@ -1,0 +1,7 @@
+/target/
+/.env
+/.env.*
+!/.env.example
+/.test-data/
+/secrets/
+*.key

@@ -1,0 +1,72 @@
+name: holotes-foundation-dev
+
+x-backend: &backend
+  image: ${HOLOTES_BACKEND_IMAGE:-holotes-foundation:dev}
+  build: .
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+
+x-database-config: &database-config
+  HOLOTES_DB_HOST: db
+  HOLOTES_DB_NAME: holotes_dev
+  HOLOTES_DB_TLS: disable
+
+services:
+  db:
+    image: postgres:19.0-bookworm@sha256:f8b826440669ad283328d2ac8326682539eddd91867904ad5abf4ec19269d241
+    environment:
+      POSTGRES_DB: holotes_dev
+      POSTGRES_USER: holotes_bootstrap
+      POSTGRES_PASSWORD: ${HOLOTES_DB_ADMIN_PASSWORD:?set a development admin password}
+      HOLOTES_DB_MIGRATOR_PASSWORD: ${HOLOTES_DB_MIGRATOR_PASSWORD:?set a development migration password}
+      HOLOTES_DB_RUNTIME_PASSWORD: ${HOLOTES_DB_RUNTIME_PASSWORD:?set a development runtime password}
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./infra/bootstrap.sh:/docker-entrypoint-initdb.d/10-holotes.sh:ro
+      - ./infra/bootstrap.sql:/opt/holotes/bootstrap.sql:ro
+    networks: [database]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U holotes_bootstrap -d holotes_dev"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  migrate:
+    <<: *backend
+    command: [migrate]
+    environment:
+      <<: *database-config
+      HOLOTES_DB_MIGRATOR_PASSWORD: ${HOLOTES_DB_MIGRATOR_PASSWORD:?set a development migration password}
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [database]
+
+  server:
+    <<: *backend
+    environment:
+      <<: *database-config
+      HOLOTES_PUBLIC_BIND: "0.0.0.0:8080"
+      HOLOTES_DB_RUNTIME_PASSWORD: ${HOLOTES_DB_RUNTIME_PASSWORD:?set a development runtime password}
+    ports:
+      - "127.0.0.1:${HOLOTES_HOST_PORT:-18080}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    networks: [database, web]
+    stop_grace_period: 25s
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "2", "http://127.0.0.1:8080/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+networks:
+  database:
+    internal: true
+  web: {}
+
+volumes:
+  pgdata: {}

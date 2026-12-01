@@ -58,3 +58,8 @@ desktop.ini
 !demo_data/**
 
 .tools/
+
+# Build artifacts, dependency caches and temporary test data
+target/
+node_modules/
+.test-data/

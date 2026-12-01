@@ -1,0 +1,21 @@
+# Overlay for the disposable Compose validator. Generated certs are supplied as a bind mount.
+services:
+  db:
+    entrypoint:
+      - sh
+      - -ec
+      - |
+        install -d -o postgres -g postgres -m 0750 /run/holotes-tls
+        install -o postgres -g postgres -m 0600 /tls-fixture/server.key /run/holotes-tls/server.key
+        install -o postgres -g postgres -m 0644 /tls-fixture/server.crt /run/holotes-tls/server.crt
+        exec docker-entrypoint.sh "$$@"
+      - holotes-tls
+    command: [postgres, -c, ssl=on, -c, ssl_cert_file=/run/holotes-tls/server.crt, -c, ssl_key_file=/run/holotes-tls/server.key]
+    volumes:
+      - ${HOLOTES_TLS_FIXTURE:?set the disposable certificate directory}:/tls-fixture:ro
+  server:
+    environment:
+      HOLOTES_DB_TLS: verify-full
+      HOLOTES_DB_CA_FILE: /tls-fixture/ca.crt
+    volumes:
+      - ${HOLOTES_TLS_FIXTURE:?set the disposable certificate directory}/ca.crt:/tls-fixture/ca.crt:ro
