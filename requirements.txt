@@ -1,8 +1,0 @@
-pandas==3.0.5
-plotly==6.9.0
-python-dotenv==1.2.2
-SQLAlchemy==2.0.51
-streamlit==1.60.0
-alembic==1.18.5
-Telethon==1.44.0
-python-socks[asyncio]==3.0.0
