@@ -1,118 +1,36 @@
 # Contributing to Holotes
 
-Thank you for your interest in Holotes.
+Use `develop` for changes to the server edition. `main` is the stable branch. Keep changes focused and use Conventional Commits in English.
 
-Holotes is an early-stage open-source management accounting system. Bug reports, feature proposals, documentation improvements, and pull requests are welcome.
+## Build and test
 
-## Before contributing
-
-Please do not include any confidential or real financial data in:
-
-- issues;
-- screenshots;
-- example files;
-- tests;
-- commits;
-- pull requests.
-
-Bank statements, personal data, credentials, API tokens, and production databases must never be committed to the repository.
-
-## Development setup
-
-Python 3.12 is recommended.
-
-Clone the repository:
-
-```bash
-git clone https://github.com/swgplaya/holotes.git
-cd holotes
-```
-
-Create a virtual environment:
-
-```bash
-python -m venv .venv
-```
-
-Activate it on Windows:
-
-```powershell
-.\.venv\Scripts\Activate.ps1
-```
-
-Activate it on Linux or macOS:
-
-```bash
-source .venv/bin/activate
-```
-
-Install dependencies:
-
-```bash
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-```
-
-Run the application:
-
-```bash
-python -m streamlit run app.py
-```
-
-## Making changes
-
-Before starting a larger change:
-
-1. Check existing issues and pull requests.
-2. Open an issue describing the proposed change.
-3. Keep each pull request focused on one feature or problem.
-4. Avoid unrelated formatting or refactoring.
-5. Preserve backward compatibility with existing local databases when possible.
-
-## Code guidelines
-
-- Keep business logic outside the Streamlit interface where practical.
-- Use explicit and descriptive names.
-- Validate external input before writing it to the database.
-- Use database transactions for multi-step mutations.
-- Do not silently overwrite manually classified financial data.
-- Keep P&L and Cash Flow decisions independent.
-- Add tests for new business logic when possible.
-
-## Checks
-
-Before submitting a pull request, run:
-
-```bash
-python -m compileall app.py src
-git diff --check
-```
-
-Also start the Streamlit application and manually verify the changed workflow.
-
-## Commit messages
-
-Use short imperative commit messages, for example:
+Install Rust through rustup. The backend pins the toolchain and dependency graph. From `backend/`:
 
 ```text
-Add transaction import validation
-Fix duplicate rule detection
-Refactor payment calendar repository
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --workspace --release --locked
 ```
 
-## Reporting bugs
+See the [README](README.md) to start the Compose stack. On Windows, `pwsh -File infra/test-postgres.ps1 -PgBin <directory>` runs the PostgreSQL integration test against a fresh cluster. With Docker Desktop on Windows, run:
 
-A useful bug report should include:
+```text
+docker --context desktop-linux build --target verify -t holotes-foundation-verify:local .
+docker --context desktop-linux build --target msrv .
+pwsh -File infra/test-compose.ps1 -VerifyImage holotes-foundation-verify:local -Rebuild
+```
 
-- the expected behavior;
-- the actual behavior;
-- reproduction steps;
-- the Python version;
-- the operating system;
-- the relevant traceback.
+## Legacy comparison
 
-Remove all confidential information before publishing logs or screenshots.
+The v0.2.3 financial reference is commit `e982be3d3a59739e1592fc2bca038ec8c792910c`. From the repository root, verify the release tag and create a separate checkout:
 
-## License
+```text
+git fetch origin tag v0.2.3
+git rev-parse "refs/tags/v0.2.3^{commit}"
+git worktree add --detach ../holotes-legacy-v0.2.3 refs/tags/v0.2.3
+```
 
-By contributing to Holotes, you agree that your contributions will be licensed under the MIT License.
+Compare the resolved commit to the reference above before running legacy code. The release includes the original Python tests and migrations. Use a fresh SQLite database and the [demo CSV](demo_data/tbank_demo_statement.csv). Its byte-level SHA-256 is `e02ba2a1d82b808b40097100afc5d75ca424f0e195f68dc07cf89b35145aa20a`. Preserve the exact input and rounding rules in regression tests.
+
+Use synthetic data in tests, bug reports and screenshots. Keep credentials, actual statements, production databases and private backups outside Git.
