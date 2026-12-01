@@ -1,0 +1,530 @@
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+import type { Page } from "@playwright/test";
+
+const password = process.env.HOLOTES_E2E_PASSWORD;
+if (!password) throw new Error("Missing ephemeral fixture password");
+const fixturePassword: string = password;
+
+async function login(page: Page, name = "e2e-admin", secret = fixturePassword) {
+  await page.getByLabel("Логин", { exact: true }).fill(name);
+  await page.getByLabel("Пароль", { exact: true }).fill(secret);
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+}
+
+async function capture(page: Page, name: string) {
+  const directory = process.env.HOLOTES_VISUAL_DIR;
+  if (directory) {
+    await page.evaluate(() => document.fonts.ready.then(() => undefined));
+    await page.screenshot({
+      path: join(directory, name + ".png"),
+      fullPage: true,
+    });
+  }
+}
+
+async function visualTheme(page: Page, theme: "light" | "dark") {
+  await page.evaluate(
+    (value) => localStorage.setItem("holotes-theme", value),
+    theme,
+  );
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
+  await expect(page.getByRole("heading", { name: "Загрузка…" })).toHaveCount(0);
+  const assessment = await page.evaluate(() => {
+    function luminance(color: string) {
+      const channels = color
+        .match(/\d+/g)!
+        .slice(0, 3)
+        .map((value) => {
+          const channel = Number(value) / 255;
+          return channel <= 0.04045
+            ? channel / 12.92
+            : ((channel + 0.055) / 1.055) ** 2.4;
+        });
+      return (
+        channels[0]! * 0.2126 + channels[1]! * 0.7152 + channels[2]! * 0.0722
+      );
+    }
+    function contrast(element: Element, foreground = "color") {
+      const style = getComputedStyle(element);
+      let surface: Element | null = element;
+      while (
+        surface &&
+        getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)"
+      )
+        surface = surface.parentElement;
+      const pair = [
+        style.getPropertyValue(foreground),
+        surface
+          ? getComputedStyle(surface).backgroundColor
+          : getComputedStyle(document.body).backgroundColor,
+      ]
+        .map(luminance)
+        .sort((a, b) => a - b);
+      return (pair[1]! + 0.05) / (pair[0]! + 0.05);
+    }
+    const checks: [string, number, string?][] = [
+      [".welcome-brand strong, .brand strong", 3],
+      [".subtle", 4.5],
+      [".primary", 4.5],
+      [".company-name", 4.5],
+      ["nav p", 4.5],
+      ["nav a span", 4.5],
+      ["nav a[aria-current] span", 4.5],
+      [".account small", 4.5],
+      ["main h1", 4.5],
+      ["input", 4.5],
+      ["input, select", 3, "border-top-color"],
+      ["th", 4.5],
+    ];
+    return checks.flatMap(([selector, minimum, foreground]) =>
+      [...document.querySelectorAll(selector)].map((element) => ({
+        selector,
+        minimum,
+        ratio: contrast(element, foreground),
+      })),
+    );
+  });
+  for (const { selector, minimum, ratio } of assessment) {
+    expect(
+      ratio,
+      `${theme}: ${selector} (${ratio.toFixed(2)}:1)`,
+    ).toBeGreaterThanOrEqual(minimum);
+  }
+}
+
+async function expectCenteredLogin(page: Page) {
+  const header = await page.locator(".welcome-brand").boundingBox();
+  const card = await page.locator(".login-card").boundingBox();
+  const screen = page.viewportSize();
+  if (!header || !card || !screen) throw new Error("Missing login layout");
+  expect(Math.abs(card.x + card.width / 2 - screen.width / 2)).toBeLessThan(2);
+  expect(
+    Math.abs(card.y + card.height / 2 - (screen.height + header.height) / 2),
+  ).toBeLessThan(2);
+}
+
+test("visual review of themes, fonts, roles and route permissions", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.setTimeout(75_000);
+  const fonts: string[] = [];
+  const external: string[] = [];
+  page.on("request", (request) => {
+    if (request.resourceType() === "font") fonts.push(request.url());
+    if (new URL(request.url()).origin !== baseURL) external.push(request.url());
+  });
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  await page.goto("/");
+  await expect(
+    page.getByRole("heading", { name: "Вход", exact: true }),
+  ).toBeVisible();
+  for (const theme of ["light", "dark"] as const) {
+    await visualTheme(page, theme);
+    await expect(
+      page.getByRole("heading", { name: "Вход", exact: true }),
+    ).toBeVisible();
+    await expectCenteredLogin(page);
+    await capture(page, `01-login-${theme}-1920x1080`);
+  }
+  await page.keyboard.press("Tab");
+  await expect(page.getByRole("button", { name: "Оформление" })).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(page.getByLabel("Логин", { exact: true })).toBeFocused();
+  expect(
+    await page
+      .getByLabel("Логин", { exact: true })
+      .evaluate((element) => getComputedStyle(element).outlineStyle),
+  ).toBe("solid");
+  expect(
+    await page.evaluate(async () => {
+      const faces = await document.fonts.load("600 14px Inter", "Платёж ₽ € $");
+      const context = document.createElement("canvas").getContext("2d")!;
+      return (
+        faces.some(
+          (face) => face.status === "loaded" && face.family === "Inter",
+        ) &&
+        ["Ж", "я", "₽", "€", "$"].every((glyph) => {
+          context.font = "600 32px monospace";
+          const fallback = context.measureText(glyph).width;
+          context.font = "600 32px Inter, monospace";
+          return context.measureText(glyph).width !== fallback;
+        })
+      );
+    }),
+  ).toBe(true);
+  expect(fonts.length).toBeGreaterThan(0);
+  expect(
+    fonts.every(
+      (url) => new URL(url).pathname === "/fonts/InterVariable.woff2",
+    ),
+  ).toBe(true);
+  expect(external).toEqual([]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectCenteredLogin(page);
+  await capture(page, "01-login-mobile-390x844");
+  await page.setViewportSize({ width: 1920, height: 1080 });
+
+  await login(page);
+  await expect(page.locator(".company-name")).toHaveText(
+    "Бюро Северный Свет — Équipe Международных Финансов",
+  );
+  await page.goto("/users");
+  for (const [theme, width, height] of [
+    ["light", 1920, 1080],
+    ["dark", 1366, 768],
+  ] as const) {
+    await page.setViewportSize({ width, height });
+    await visualTheme(page, theme);
+    if (theme === "light") {
+      for (const selector of [".sidebar", ".toolbar"]) {
+        await expect(page.locator(selector)).toHaveCSS(
+          "background-color",
+          "rgb(217, 52, 65)",
+        );
+      }
+      for (const selector of [
+        ".company-name",
+        ".account",
+        "nav p",
+        "nav a:not([aria-current]) span",
+      ]) {
+        await expect(page.locator(selector).first()).toHaveCSS(
+          "background-color",
+          "rgba(0, 0, 0, 0)",
+        );
+      }
+    }
+    await expect(
+      page.getByRole("heading", { name: "Пользователи", exact: true }),
+    ).toBeVisible();
+    await expect(page.getByRole("table")).toBeVisible();
+    await capture(page, `02-admin-${theme}-${width}x${height}`);
+  }
+  for (const [username, role] of [
+    ["visual-editor", "editor"],
+    ["visual-viewer", "viewer"],
+  ] as const) {
+    const proof = await (await page.request.get("/api/v1/auth/csrf")).json();
+    const create = (password: string) =>
+      page.request.post("/api/v1/users", {
+        headers: { origin: baseURL!, "x-csrf-token": proof.csrf_token },
+        data: { login: username, role, password },
+      });
+    if (role === "viewer") {
+      for (const invalid of ["", "🦊".repeat(129)]) {
+        const response = await create(invalid);
+        expect(response.status()).toBe(400);
+        expect((await response.json()).code).toBe("invalid_password_length");
+      }
+    }
+    const secret = role === "editor" ? "🦊".repeat(128) : " я ";
+    const created = await create(secret);
+    expect(created.status()).toBe(201);
+    const context = await browser.newContext({
+      baseURL,
+      ignoreHTTPSErrors: true,
+      viewport: { width: 1366, height: 768 },
+      colorScheme: "light",
+    });
+    try {
+      const member = await context.newPage();
+      await member.goto("/");
+      await login(member, username, secret);
+      const navigation = member.getByRole("navigation");
+      await expect(
+        navigation.getByRole("link", { name: "P&L", exact: true }),
+      ).toBeVisible();
+      await expect(
+        navigation.getByRole("link", { name: "Пользователи" }),
+      ).toHaveCount(0);
+      await expect(navigation.getByText("Администрирование")).toHaveCount(0);
+      if (role === "viewer") {
+        await expect(
+          navigation.getByText("Данные", { exact: true }),
+        ).toHaveCount(0);
+        for (const path of [
+          "operations",
+          "classification",
+          "rules",
+          "import",
+        ]) {
+          await member.goto("/" + path);
+          await expect(member.getByRole("alert")).toHaveText(
+            "У вас нет доступа к этому разделу.",
+          );
+          await expect(
+            member.getByRole("heading", { name: "Раздел в разработке" }),
+          ).toHaveCount(0);
+        }
+      } else {
+        await expect(
+          navigation.getByText("Данные", { exact: true }),
+        ).toBeVisible();
+      }
+      await member.goto("/audit");
+      await expect(member.getByRole("alert")).toHaveText(
+        "У вас нет доступа к этому разделу.",
+      );
+      expect((await member.request.get("/api/v1/audit")).status()).toBe(403);
+      await member.goto(role === "viewer" ? "/pnl" : "/operations");
+      await expect(
+        member.getByRole("heading", { name: "Раздел в разработке" }),
+      ).toBeVisible();
+      await capture(member, `03-${role}-light-1366x768`);
+    } finally {
+      await context.close();
+    }
+  }
+
+  await page.goto("/audit");
+  await expect(
+    page.getByRole("cell", { name: "e2e-admin", exact: true }).first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: "Система", exact: true }).first(),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("cell", { name: "visual-viewer", exact: true }).first(),
+  ).toBeVisible();
+  await capture(page, "04-audit-dark-1366x768");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/operations");
+  const menu = page.getByRole("button", { name: "Основная навигация" });
+  const mobileMain = page.locator("main");
+  await expect(
+    mobileMain.getByRole("heading", { name: "Операции", exact: true }),
+  ).toBeVisible();
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  const closed = await mobileMain.boundingBox();
+  await capture(page, "05-mobile-closed-390x844");
+  await menu.focus();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("link", { name: "Операции", exact: true }),
+  ).toBeFocused();
+  const opened = await mobileMain.boundingBox();
+  expect(opened?.y).toBe(closed?.y);
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeFocused();
+  await menu.click();
+  await capture(page, "05-mobile-open-390x844");
+  await page.getByRole("link", { name: "P&L", exact: true }).click();
+  await expect(menu).toHaveAttribute("aria-expanded", "false");
+  await expect(mobileMain).toBeFocused();
+  await page.getByRole("button", { name: "Выйти", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Вход", exact: true }),
+  ).toBeVisible();
+});
+
+test("setup is informational with no web bootstrap", async ({ page }) => {
+  await page.goto("/users");
+  await expect(
+    page.getByRole("heading", { name: "Требуется настройка" }),
+  ).toBeVisible();
+  await expect(page.getByRole("form")).toHaveCount(0);
+  expect((await page.request.get("/api/v1/auth/status")).status()).toBe(200);
+  const landing = await page.request.get("/");
+  const denied = await page.request.get("/api/v1/profile");
+  expect(denied.status()).toBe(401);
+  for (const response of [landing, denied]) {
+    expect(response.headers()).toMatchObject({
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "referrer-policy": "no-referrer",
+      "permissions-policy": "camera=(), microphone=(), geolocation=()",
+    });
+    expect(response.headers()["content-security-policy"]).toContain(
+      "frame-ancestors 'none'",
+    );
+    expect(response.headers()["content-security-policy"]).toContain(
+      "default-src 'self'",
+    );
+    expect(response.headers()).not.toHaveProperty("server");
+  }
+  expect(denied.headers()["cache-control"]).toBe("no-store");
+  expect((await page.request.get("/internal/health")).status()).toBe(404);
+  expect((await page.request.get("/api/v1/auth/initialize")).status()).toBe(
+    404,
+  );
+});
+
+test("Russian shell, reload, two devices, secure cookie and logout", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  await page.goto("/operations");
+  await login(page, "e2e-admin", "invalid-e2e-password");
+  await expect(page.getByRole("alert")).toContainText(
+    "Неверный логин или пароль",
+  );
+  await login(page);
+  await expect(
+    page.getByRole("heading", { name: "Раздел в разработке" }),
+  ).toBeVisible();
+  const navigation = page.getByRole("navigation");
+  for (const section of [
+    "Операции",
+    "Классификация",
+    "Правила",
+    "P&L",
+    "ДДС",
+    "Юнит-экономика",
+    "Платёжный календарь",
+    "Импорт",
+    "Настройки",
+  ]) {
+    await expect(
+      navigation.getByRole("link", { name: section, exact: true }),
+    ).toBeVisible();
+  }
+  const cookie = (await page.context().cookies()).find(
+    (item) => item.name === "__Host-holotes_session",
+  );
+  expect(cookie).toMatchObject({
+    httpOnly: true,
+    secure: true,
+    sameSite: "Lax",
+    path: "/",
+    domain: "localhost",
+  });
+  expect(await page.evaluate(() => document.cookie)).not.toContain(
+    "holotes_session",
+  );
+  await page.reload();
+  await expect(page.getByRole("heading", { name: "Операции" })).toBeVisible();
+  const second = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+  try {
+    const secondPage = await second.newPage();
+    await secondPage.goto("/");
+    await login(secondPage);
+    await expect(
+      secondPage.getByRole("heading", { name: "Операции" }),
+    ).toBeVisible();
+    await navigation.getByRole("link", { name: "Настройки" }).click();
+    await expect(page.getByText("2 активных сеанса")).toBeVisible();
+    await page.getByRole("button", { name: "Отозвать" }).click();
+    await expect(page.getByText("1 активный сеанс")).toBeVisible();
+    await secondPage.reload();
+    await expect(
+      secondPage.getByRole("heading", { name: "Вход", exact: true }),
+    ).toBeVisible();
+  } finally {
+    await second.close();
+  }
+  await page.getByRole("button", { name: "Выйти", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Вход", exact: true }),
+  ).toBeVisible();
+  expect((await page.request.get("/api/v1/profile")).status()).toBe(401);
+});
+
+test("administration, role denial, missing locale fallback and password change", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const viewerSecret = fixturePassword.slice(0, 48);
+  await page.goto("/users");
+  await login(page);
+  await expect(
+    page.getByRole("heading", { name: "Новый пользователь" }),
+  ).toBeVisible();
+  await page.getByLabel("Логин").fill("e2e-viewer");
+  await page.getByLabel("Новый пароль", { exact: true }).fill(viewerSecret);
+  await page.getByLabel("Повторите пароль", { exact: true }).fill(viewerSecret);
+  await page.getByRole("button", { name: "Создать" }).click();
+  await expect(page.getByRole("cell", { name: "e2e-viewer" })).toBeVisible();
+  await page.getByRole("link", { name: "Журнал аудита" }).click();
+  await expect(
+    page
+      .getByRole("row")
+      .filter({ hasText: "e2e-viewer" })
+      .getByRole("cell", { name: "Пользователь создан", exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "Выйти", exact: true }).click();
+
+  const viewers = await browser.newContext({
+    baseURL,
+    ignoreHTTPSErrors: true,
+  });
+  try {
+    const viewer = await viewers.newPage();
+    await viewer.goto("/users");
+    await login(viewer, "e2e-viewer", viewerSecret);
+    await expect(
+      viewer.getByText("У вас нет доступа к этому разделу."),
+    ).toBeVisible();
+    expect((await viewer.request.get("/api/v1/users")).status()).toBe(403);
+    const locale = await viewer.evaluate(async () => {
+      const current = await (await fetch("/api/v1/profile")).json();
+      const { csrf_token } = await (await fetch("/api/v1/auth/csrf")).json();
+      const updated = await fetch("/api/v1/profile", {
+        method: "PATCH",
+        headers: {
+          "content-type": "application/json",
+          "x-csrf-token": csrf_token,
+        },
+        body: JSON.stringify({ locale: "en", version: current.version }),
+      });
+      return updated.status;
+    });
+    expect(locale).toBe(200);
+    await viewer.goto("/settings");
+    await expect(
+      viewer.getByRole("heading", { name: "Профиль" }),
+    ).toBeVisible();
+    await expect(viewer.locator("html")).toHaveAttribute("lang", "ru");
+    await viewer.getByLabel("Текущий пароль").fill(viewerSecret);
+    await viewer.getByLabel("Новый пароль", { exact: true }).fill("🦊");
+    await expect(viewer.getByText(/Короткий пароль/)).toBeVisible();
+    await viewer.getByLabel("Повторите пароль").fill("я");
+    await viewer.getByRole("button", { name: "Сменить пароль" }).click();
+    await expect(viewer.getByRole("alert")).toContainText(
+      "Пароли не совпадают",
+    );
+    await viewer.getByLabel("Повторите пароль").fill("🦊");
+    await viewer.getByRole("button", { name: "Сменить пароль" }).click();
+    await expect(
+      viewer.getByText("Пароль изменён", { exact: true }),
+    ).toBeVisible();
+    await viewer.getByRole("button", { name: "Выйти", exact: true }).click();
+    await login(viewer, "e2e-viewer", "🦊");
+    await expect(
+      viewer.getByRole("heading", { name: "Профиль" }),
+    ).toBeVisible();
+  } finally {
+    await viewers.close();
+  }
+});
+
+test("mobile navigation, two themes and backend timeout state", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.goto("/");
+  await login(page);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.getByRole("button", { name: "Оформление" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+  await page.getByRole("button", { name: "Основная навигация" }).click();
+  await page.getByRole("link", { name: "P&L", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "P&L", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.getByRole("button", { name: "Выйти", exact: true }).click();
+  await page.route("**/api/v1/auth/status", (route) => route.abort());
+  await page.reload();
+  await expect(
+    page.getByRole("heading", { name: /Сервер временно недоступен/ }),
+  ).toBeVisible();
+});

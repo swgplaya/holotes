@@ -18,7 +18,7 @@ Holotes — приложение с открытым исходным кодом
 
 1. Скопируйте `.env.example` в `.env` и задайте три разных случайных пароля для отдельной БД разработки.
 2. Выполните `docker compose config --quiet`, затем `docker compose up --build -d`.
-3. Проверьте `curl --fail http://127.0.0.1:18080/health/ready`. Успешный ответ содержит `{"status":"ready"}`.
+3. Получите локальный CA командой `docker compose cp web:/data/caddy/pki/authorities/local/root.crt holotes-dev-ca.crt` и проверьте `curl --fail --cacert holotes-dev-ca.crt https://localhost:18080/health/ready`. Успешный ответ содержит `{"status":"ready"}`.
 
 `docker compose down` останавливает стенд и сохраняет том базы. Запускать стенд следует с синтетическими данными. Команды тестирования и способ получить исходники эталона описаны в [CONTRIBUTING.md](CONTRIBUTING.md).
 

@@ -1,0 +1,12 @@
+**
+!frontend/
+!frontend/**
+!locales/
+!locales/**
+frontend/node_modules/
+frontend/dist/
+frontend/.test-data/
+frontend/playwright-report/
+frontend/test-results/
+frontend/src/messages.generated.ts
+frontend/.env*

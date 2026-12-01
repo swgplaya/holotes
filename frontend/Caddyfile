@@ -1,0 +1,30 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+}
+
+https://localhost {
+	tls internal
+	header {
+		-Server
+		Content-Security-Policy "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
+		X-Content-Type-Options nosniff
+		X-Frame-Options DENY
+		Referrer-Policy no-referrer
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+	}
+	@backend path /api/v1 /api/v1/* /health/live /health/ready
+	handle @backend {
+		reverse_proxy server:8080
+	}
+	@private path /internal /internal/* /api/*
+	handle @private {
+		respond 404
+	}
+	handle {
+		root * /srv/holotes
+		try_files {path} /index.html
+		file_server
+	}
+}

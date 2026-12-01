@@ -1,10 +1,15 @@
 # Requires a local Docker Desktop Linux engine. Owns only the project created here.
-param([string]$Docker = 'docker', [switch]$Rebuild, [string]$VerifyImage, [switch]$OnlyRustPostgres)
+param(
+    [string]$Docker = 'docker', [string]$Context = 'desktop-linux',
+    [switch]$Rebuild, [string]$VerifyImage, [switch]$OnlyRustPostgres, [string]$BackendImage
+)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+if ($BackendImage -and $Rebuild) { throw 'Rebuild requires building the backend from source' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $project = 'holotes-check-' + [guid]::NewGuid().ToString('N').Substring(0,12)
+$image = if ($BackendImage) { $BackendImage } else { "${project}:local" }
 $scratch = Join-Path $root ".test-data/$project"
 New-Item -ItemType Directory -Force -Path $scratch | Out-Null
 $socket = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
@@ -15,8 +20,8 @@ $saved = @{}
 foreach ($key in $names) {
     $saved[$key] = [Environment]::GetEnvironmentVariable($key,'Process')
 }
-$prefix = @('--context','desktop-linux')
-$compose = @('compose','-p',$project,'-f',(Join-Path $root 'compose.yaml'))
+$prefix = @('--context',$Context)
+$compose = @('compose','--env-file',(Join-Path $root '.env.example'),'-p',$project,'-f',(Join-Path $root 'compose.yaml'))
 function Engine([string[]]$Arguments) {
     & $Docker @prefix @Arguments
     if ($LASTEXITCODE) { throw "Docker command failed (exit $LASTEXITCODE)" }
@@ -29,7 +34,7 @@ function Wait-Health([string]$Path, [int]$Status, [string]$Text) {
     $deadline = [DateTime]::UtcNow.AddSeconds(35)
     do {
         try {
-            $response = Invoke-WebRequest "http://127.0.0.1:$port/health/$Path" -SkipHttpErrorCheck -TimeoutSec 2
+            $response = Invoke-WebRequest "https://localhost:$port/health/$Path" -SkipCertificateCheck -SkipHttpErrorCheck -TimeoutSec 2
             if ($response.StatusCode -eq $Status -and $response.Content.Contains($Text)) { return }
         } catch { }
         Start-Sleep -Milliseconds 250
@@ -82,14 +87,14 @@ try {
     foreach ($key in $names) {
         $value = switch ($key) {
             HOLOTES_HOST_PORT { [string]$port }
-            HOLOTES_BACKEND_IMAGE { "${project}:local" }
+            HOLOTES_BACKEND_IMAGE { $image }
             HOLOTES_TLS_FIXTURE { $scratch.Replace('\','/') }
             default { [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24)) }
         }
         [Environment]::SetEnvironmentVariable($key,$value,'Process')
     }
-    $endpoint = (Engine @('context','inspect','desktop-linux','--format','{{.Endpoints.docker.Host}}')).Trim()
-    Assert ($endpoint -match '^npipe:/{4}./pipe/dockerDesktopLinuxEngine$') 'Expected the local Desktop Linux named pipe'
+    $endpoint = (Engine @('context','inspect',$Context,'--format','{{.Endpoints.docker.Host}}')).Trim()
+    Assert ($endpoint -match '^npipe:/{4}./pipe/dockerDesktopLinuxEngine$|^unix:///') 'Expected a local Linux engine socket'
     Assert ((Engine @('info','--format','{{.OSType}}')).Trim() -eq 'linux') 'Expected a Linux Docker Engine'
     Compose @('config','--quiet')
     $started = $true
@@ -99,7 +104,12 @@ try {
         Test-RustPostgres ((Compose @('ps','-q','db')).Trim())
         return
     }
-    Compose @('up','--build','-d')
+    if ($BackendImage) {
+        Compose @('build','web')
+        Compose @('up','--no-build','-d')
+    } else {
+        Compose @('up','--build','-d')
+    }
     Wait-Health 'live' 200 'live'
     Wait-Health 'ready' 200 'ready'
     Compose @('run','--rm','--no-deps','migrate')
@@ -110,12 +120,13 @@ try {
     $db = (Compose @('ps','-q','db')).Trim()
     Assert ((Compose @('exec','-T','server','id','-u')).Trim() -eq '10001') 'Server UID differs'
     Assert ((Engine @('inspect','--format','{{json .NetworkSettings.Ports}}',$db)) -notmatch 'HostPort') 'Database port is published'
+    Assert ((Engine @('inspect','--format','{{json .NetworkSettings.Ports}}',$server)) -notmatch 'HostPort') 'Backend port is published'
     Assert ((Engine @('network','inspect','--format','{{.Internal}}',"${project}_database")).Trim() -eq 'true') 'Database network is not internal'
     $dbNetworks = Engine @('inspect','--format','{{len .NetworkSettings.Networks}}',$db)
     Assert ($dbNetworks.Trim() -eq '1') 'Database connected to extra network'
     $dbAddress = (Engine @('inspect','--format','{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}',$db)).Trim()
     Assert ($dbAddress -match '^\d{1,3}(\.\d{1,3}){3}$') 'Expected a test database IPv4 address'
-    $null = & $Docker @prefix run --rm --pull never --network "${project}_web" --entrypoint timeout "${project}:local" 2 bash -c 'exec 3<>/dev/tcp/$1/5432' sh $dbAddress 2>&1
+    $null = & $Docker @prefix run --rm --pull never --network "${project}_web" --entrypoint timeout $image 2 bash -c 'exec 3<>/dev/tcp/$1/5432' sh $dbAddress 2>&1
     Assert ($LASTEXITCODE -in @(1,124)) 'Database reachable from web-only network or the probe failed to run'
     if ($VerifyImage) {
         Test-RustPostgres $db
@@ -159,7 +170,6 @@ try {
     }
     Write-Output 'TLS verify-full accepted the test CA and DNS name, and rejected the database IP'
     if ($Rebuild) {
-        $image = "${project}:local"
         $expectedHash = (Engine @('run','--rm','--network','none','--entrypoint','sha256sum',$image,'/usr/local/bin/holotes-server')).Trim()
         Engine @('build','--no-cache','-t',$image,'-f',(Join-Path $root 'Dockerfile'),(Split-Path $root))
         $rebuiltHash = (Engine @('run','--rm','--network','none','--entrypoint','sha256sum',$image,'/usr/local/bin/holotes-server')).Trim()

@@ -14,6 +14,8 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "npm run locales && node --test src/*.test.ts",
+    "test:e2e": "playwright test",
+    "test:compose": "node scripts/e2e.mjs",
     "build": "npm run typecheck && vite build"
   },
   "dependencies": {

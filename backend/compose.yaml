@@ -49,9 +49,11 @@ services:
     environment:
       <<: *database-config
       HOLOTES_PUBLIC_BIND: "0.0.0.0:8080"
+      HOLOTES_WEB_ORIGIN: "https://localhost:${HOLOTES_HOST_PORT:-18080}"
+      HOLOTES_SESSION_ABSOLUTE_SECONDS: ${HOLOTES_SESSION_ABSOLUTE_SECONDS:-43200}
+      HOLOTES_SESSION_IDLE_SECONDS: ${HOLOTES_SESSION_IDLE_SECONDS:-1800}
+      HOLOTES_ARGON2_PARALLELISM: ${HOLOTES_ARGON2_PARALLELISM:-2}
       HOLOTES_DB_RUNTIME_PASSWORD: ${HOLOTES_DB_RUNTIME_PASSWORD:?set a development runtime password}
-    ports:
-      - "127.0.0.1:${HOLOTES_HOST_PORT:-18080}:8080"
     depends_on:
       db:
         condition: service_healthy
@@ -65,6 +67,20 @@ services:
       timeout: 3s
       retries: 5
 
+  web:
+    build:
+      context: ..
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "127.0.0.1:${HOLOTES_HOST_PORT:-18080}:443"
+    depends_on:
+      server:
+        condition: service_started
+    networks: [web]
+    volumes:
+      - web_tls:/data
+    security_opt: [no-new-privileges:true]
+
 networks:
   database:
     internal: true
@@ -72,3 +88,4 @@ networks:
 
 volumes:
   pgdata: {}
+  web_tls: {}
