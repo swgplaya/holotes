@@ -7,7 +7,7 @@ if (!baseURL || !/^https:\/\/localhost:\d+$/.test(baseURL)) {
 export default defineConfig({
   testDir: "./e2e",
   workers: 1,
-  reporter: "line",
+  reporter: process.env.GITHUB_ACTIONS ? [["line"], ["github"]] : "line",
   use: {
     baseURL,
     browserName: "chromium",

@@ -77,4 +77,17 @@ jobs:
       - working-directory: frontend
         run: npx --no-install playwright install --with-deps chromium
       - working-directory: frontend
-        run: npm run test:compose
+        name: Playwright over isolated HTTPS
+        shell: bash
+        run: |
+          output="$RUNNER_TEMP/holotes-playwright.log"
+          if npm run test:compose 2>&1 | tee "$output"; then
+            exit 0
+          fi
+          # Playwright annotates failed assertions. Report failures before
+          # the runner starts (Compose, readiness, or CLI bootstrap) too.
+          detail=$(sed -nE 's/^(Error: (The disposable HTTPS stand is not ready|CLI bootstrap failed or echoed its password \(code [0-9]+, prompts [0-9]+\)|Repeated CLI initialization was not rejected)).*/\1/p' "$output" | tail -1)
+          if [[ -n "$detail" ]]; then
+            printf '::error title=Isolated HTTPS setup::%s\n' "$detail"
+          fi
+          exit 1
