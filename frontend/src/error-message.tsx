@@ -1,0 +1,31 @@
+import { ApiError } from "./api";
+import type { Translate } from "./format";
+
+const keys = {
+  unauthorized: "errors-unauthorized",
+  session: "errors-session",
+  csrf_rejected: "errors-csrf",
+  forbidden: "errors-forbidden",
+  invalid_input: "errors-invalid",
+  invalid_password_length: "errors-password-length",
+  password_mismatch: "errors-password-mismatch",
+  conflict: "errors-conflict",
+  last_administrator: "errors-last-administrator",
+  rate_limited: "errors-rate-limited",
+} as const;
+
+export function ErrorMessage({ error, t }: { error: unknown; t: Translate }) {
+  if (!error) return null;
+  const key =
+    error instanceof ApiError
+      ? (keys[error.code as keyof typeof keys] ?? "errors-unavailable")
+      : "errors-unavailable";
+  return (
+    <div role="alert" className="notice error">
+      {t(key)}
+      {error instanceof ApiError && error.requestId && (
+        <small>{t("errors-request", { id: error.requestId })}</small>
+      )}
+    </div>
+  );
+}

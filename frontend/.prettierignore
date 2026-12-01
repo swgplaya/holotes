@@ -1,0 +1,6 @@
+dist/
+.test-data/
+playwright-report/
+test-results/
+package-lock.json
+src/messages.generated.ts

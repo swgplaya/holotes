@@ -63,3 +63,7 @@ desktop.ini
 target/
 node_modules/
 .test-data/
+playwright-report/
+test-results/
+/frontend/src/messages.generated.ts
+/backend/holotes-dev-ca.crt

@@ -1,0 +1,97 @@
+export type Role = "administrator" | "editor" | "viewer";
+
+export type Permission =
+  | "read_data"
+  | "edit_data"
+  | "read_finance"
+  | "edit_finance"
+  | "administer_financial_data"
+  | "administer_identity"
+  | "manage_profile";
+
+export interface User {
+  id: string;
+  login: string;
+  role: Role;
+  active: boolean;
+  locale: string;
+  version: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface Session {
+  id: string;
+  current: boolean;
+  created_at: number;
+  last_seen_at: number;
+  expires_at: number;
+}
+
+export interface Account extends User {
+  company_name: string;
+  permissions: Permission[];
+}
+
+export interface AuditPage {
+  events: {
+    id: number;
+    action: string;
+    actor_id: string | null;
+    actor_login: string | null;
+    target_id: string | null;
+    target_login: string | null;
+    occurred_at: number;
+    request_id: string | null;
+  }[];
+  next_before: number | null;
+}
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    public requestId: string | null = null,
+  ) {
+    super(code);
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const response = await fetch(`/api/v1${path}`, {
+    credentials: "same-origin",
+    cache: "no-store",
+    ...init,
+  }).catch(() => {
+    throw new ApiError(503, "identity_unavailable");
+  });
+  if (!response.ok) {
+    const error = await response.json().catch(() => null);
+    throw new ApiError(
+      response.status,
+      error?.code ?? "identity_unavailable",
+      response.headers.get("x-request-id"),
+    );
+  }
+  return response.status === 204 ? (undefined as T) : response.json();
+}
+
+export function read<T>(path: string, signal?: AbortSignal) {
+  return request<T>(path, { signal });
+}
+
+export async function write<T>(
+  method: "POST" | "PATCH" | "DELETE",
+  path: string,
+  body?: object,
+): Promise<T> {
+  const { csrf_token } = await read<{ csrf_token: string }>("/auth/csrf");
+  return request<T>(path, {
+    method,
+    headers: {
+      "x-csrf-token": csrf_token,
+      ...(body === undefined ? {} : { "content-type": "application/json" }),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
