@@ -1,5 +1,8 @@
 * text=auto
 
+# Keep the byte-exact bank fixture identical on Windows and Linux.
+demo_data/tbank_demo_statement.csv text eol=crlf
+
 *.py     text eol=lf
 *.md     text eol=lf
 *.yml    text eol=lf
