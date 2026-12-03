@@ -12,6 +12,12 @@ const keys = {
   conflict: "errors-conflict",
   last_administrator: "errors-last-administrator",
   rate_limited: "errors-rate-limited",
+  bank_capacity: "errors-bank-capacity",
+  bank_busy: "errors-bank-busy",
+  file_too_large: "errors-file-too-large",
+  amount_overflow: "errors-amount-overflow",
+  import_storage_unavailable: "errors-import-storage",
+  not_found: "errors-route-not-found",
 } as const;
 
 export function ErrorMessage({ error, t }: { error: unknown; t: Translate }) {

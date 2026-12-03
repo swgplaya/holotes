@@ -6,6 +6,7 @@ import type { Account, User } from "./api";
 import { i18n } from "./i18n";
 import { ErrorMessage } from "./error-message";
 import { Audit, Profile, Users } from "./pages";
+import { Imports, Operations } from "./banking";
 import "./styles.css";
 
 const brand = "HOLOTES";
@@ -169,6 +170,14 @@ function App() {
   const currentPage =
     page || (user?.permissions.includes("read_data") ? "operations" : "pnl");
 
+  function navigate(target: string) {
+    if (page !== target) history.pushState(null, "", `/${target}`);
+    setPage(target);
+    if (navigation) requestAnimationFrame(() => mainContent.current?.focus());
+    setNavigation(false);
+    setError(undefined);
+  }
+
   function nav(target: string, label: string) {
     return (
       <a
@@ -185,12 +194,7 @@ function App() {
           )
             return;
           event.preventDefault();
-          if (page !== target) history.pushState(null, "", `/${target}`);
-          setPage(target);
-          if (navigation)
-            requestAnimationFrame(() => mainContent.current?.focus());
-          setNavigation(false);
-          setError(undefined);
+          navigate(target);
         }}
       >
         <span>{label}</span>
@@ -296,6 +300,17 @@ function App() {
   else if (currentPage === "users")
     content = <Users {...common} onUser={updateUser} user={user} />;
   else if (currentPage === "audit") content = <Audit {...common} />;
+  else if (currentPage === "operations") content = <Operations {...common} />;
+  else if (currentPage === "import")
+    content = (
+      <Imports
+        key={user.id}
+        {...common}
+        userId={user.id}
+        onOperations={() => navigate("operations")}
+        admin={user.permissions.includes("administer_financial_data")}
+      />
+    );
   else
     content = (
       <section className="panel placeholder">
@@ -319,6 +334,15 @@ function App() {
         className={navigation ? "sidebar open" : "sidebar"}
         id="sidebar"
       >
+        <button
+          className="mobile-nav sidebar-dismiss"
+          onClick={() => {
+            setNavigation(false);
+            navToggle.current?.focus();
+          }}
+        >
+          {t("nav-close")}
+        </button>
         <div className="brand">
           <strong>{brand}</strong>
           <span className="company-name" dir="auto">
@@ -365,7 +389,13 @@ function App() {
           ref={mainContent}
           inert={navigation}
           tabIndex={-1}
-          className={settings ? "page settings-page" : "page"}
+          className={
+            settings
+              ? "page settings-page"
+              : currentPage === "operations" && allowed
+                ? "page operations-page"
+                : "page"
+          }
         >
           <h1>{title}</h1>
           <ErrorMessage error={error} t={t} />

@@ -47,9 +47,10 @@ const env = {
   HOLOTES_DB_ADMIN_PASSWORD: fixture(),
   HOLOTES_DB_MIGRATOR_PASSWORD: fixture(),
   HOLOTES_DB_RUNTIME_PASSWORD: fixture(),
-  HOLOTES_E2E_PASSWORD: previous ? randomBytes(80).toString("hex") : fixture(),
+  HOLOTES_E2E_PASSWORD: fixture(),
   HOLOTES_HOST_PORT: String(port),
   HOLOTES_E2E_URL: origin,
+  HOLOTES_E2E_PROJECT: id,
   HOLOTES_SESSION_ABSOLUTE_SECONDS: "43200",
   HOLOTES_SESSION_IDLE_SECONDS: "1800",
   HOLOTES_ARGON2_PARALLELISM: "2",
@@ -210,7 +211,7 @@ function installedState() {
     "-d",
     "holotes_dev",
     "-c",
-    "SELECT md5((SELECT string_agg(row_to_json(c)::text, '') FROM holotes.company_settings c) || (SELECT string_agg(row_to_json(u)::text, '' ORDER BY u.id) FROM holotes.users u) || (SELECT string_agg(row_to_json(e)::text, '' ORDER BY e.id) FROM holotes.audit_events e))",
+    "SELECT md5((SELECT string_agg(row_to_json(c)::text, '') FROM holotes.company_settings c) || (SELECT string_agg(row_to_json(u)::text, '' ORDER BY u.id) FROM holotes.users u) || (SELECT string_agg((to_jsonb(e) - 'bank_batch_id')::text, '' ORDER BY e.id) FROM holotes.audit_events e))",
   ).trim();
 }
 async function waitReady() {
@@ -234,12 +235,25 @@ async function waitReady() {
   if (readiness !== 200)
     throw new Error("The disposable HTTPS stand is not ready");
 }
+async function waitDatabase() {
+  // A new volume can take longer to fsync on a development machine.
+  // Wait for the configured healthcheck before Compose evaluates dependencies.
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    const status = JSON.parse(run("ps", "--format", "json", "db"));
+    if (status.Health === "healthy") return;
+    if (status.State === "exited" || status.State === "dead") break;
+    await delay(1_000);
+  }
+  throw new Error("The disposable PostgreSQL container did not become healthy");
+}
 async function exerciseUi() {
   browser("--grep", "setup is informational");
   await initialize();
   if (previous) {
     const before = installedState();
     env.HOLOTES_BACKEND_IMAGE = prebuiltBackend;
+    stream("run", "--rm", "-T", "--no-deps", "migrate");
     stream("up", "--no-build", "--no-deps", "--force-recreate", "-d", "server");
     await waitReady();
     if (!/^[0-9a-f]{32}$/.test(before) || installedState() !== before) {
@@ -273,7 +287,14 @@ async function exerciseUi() {
     throw new Error("Repeated CLI initialization was not rejected");
   stream("restart", "server");
   await waitReady();
-  browser("--grep-invert", "setup is informational");
+  browser(
+    "--grep-invert",
+    "setup is informational|release import measurements",
+  );
+  // The benchmark adds audit events and users. Run it after assertions that
+  // inspect the first page of the functional fixture's audit history.
+  if (["1", "heavy"].includes(process.env.HOLOTES_BANK_BENCH))
+    browser("--grep", "release import measurements");
   const logs = run("logs", "--no-color", "server");
   if (
     logs.includes(env.HOLOTES_E2E_PASSWORD) ||
@@ -285,6 +306,8 @@ async function exerciseUi() {
 }
 try {
   stream("config", "--quiet");
+  stream("up", "--no-deps", "-d", "db");
+  await waitDatabase();
   if (prebuiltBackend) {
     stream("build", "web");
     stream("up", "--no-build", "-d");

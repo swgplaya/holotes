@@ -1,6 +1,35 @@
 import { FluentBundle, FluentResource } from "@fluent/bundle";
 import type { Messages } from "./messages.generated.ts";
 
+export type Money = { minor_units: string; currency: "RUB" };
+
+export function formatMoney(money: Money, locale: string): string {
+  const minor = BigInt(money.minor_units);
+  const magnitude = minor < 0n ? -minor : minor;
+  const whole = magnitude / 100n;
+  const fraction = new Intl.NumberFormat(locale, {
+    useGrouping: false,
+    minimumIntegerDigits: 2,
+  }).format(magnitude % 100n);
+  const formatter = new Intl.NumberFormat(locale, {
+    style: "currency",
+    currency: money.currency,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+  const negativeSubunit = minor < 0n && whole === 0n;
+  const display = minor < 0n ? (negativeSubunit ? -1n : -whole) : whole;
+  const zero = new Intl.NumberFormat(locale, { useGrouping: false }).format(0n);
+  return formatter
+    .formatToParts(display)
+    .map((part) => {
+      if (part.type === "fraction") return fraction;
+      if (negativeSubunit && part.type === "integer") return zero;
+      return part.value;
+    })
+    .join("");
+}
+
 export type MessageKey = keyof Messages;
 export type Translate = <K extends MessageKey>(
   key: K,

@@ -1,7 +1,16 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { makeBundle, translator } from "./format.ts";
+import { formatMoney, makeBundle, translator } from "./format.ts";
+
+test("exact bigint formatting including the negative sub-ruble case", () => {
+  const format = (minor_units: string) =>
+    formatMoney({ minor_units, currency: "RUB" }, "ru").replace(/\s/g, " ");
+  assert.equal(format("9223372036854775807"), "92 233 720 368 547 758,07 ₽");
+  assert.equal(format("-9223372036854775808"), "-92 233 720 368 547 758,08 ₽");
+  assert.equal(format("-1"), "-0,01 ₽");
+  assert.equal(format("0"), "0,00 ₽");
+});
 
 const ru = makeBundle(
   "ru",

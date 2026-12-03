@@ -43,6 +43,7 @@ export interface AuditPage {
     target_login: string | null;
     occurred_at: number;
     request_id: string | null;
+    bank_batch_id: string | null;
   }[];
   next_before: number | null;
 }
@@ -84,14 +85,29 @@ export async function write<T>(
   method: "POST" | "PATCH" | "DELETE",
   path: string,
   body?: object,
+  idempotencyKey?: string,
 ): Promise<T> {
   const { csrf_token } = await read<{ csrf_token: string }>("/auth/csrf");
   return request<T>(path, {
     method,
     headers: {
       "x-csrf-token": csrf_token,
+      ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
       ...(body === undefined ? {} : { "content-type": "application/json" }),
     },
     body: body === undefined ? undefined : JSON.stringify(body),
+  });
+}
+
+export async function upload<T>(file: File): Promise<T> {
+  const { csrf_token } = await read<{ csrf_token: string }>("/auth/csrf");
+  return request<T>("/imports/previews", {
+    method: "POST",
+    headers: {
+      "x-csrf-token": csrf_token,
+      "content-type": "application/octet-stream",
+      "x-filename": encodeURIComponent(file.name),
+    },
+    body: file,
   });
 }

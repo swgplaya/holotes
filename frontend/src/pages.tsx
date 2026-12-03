@@ -9,6 +9,11 @@ import { newPassword, PasswordFields } from "./password-fields";
 
 const roles: Role[] = ["administrator", "editor", "viewer"];
 const actions = [
+  "bank-import-confirmed",
+  "bank-original-downloaded",
+  "bank-batch-deleted",
+  "bank-unlinked-deleted",
+  "bank-cleared",
   "company-initialized",
   "login-succeeded",
   "login-failed",
@@ -506,6 +511,12 @@ export function Audit({ t, locale, onError }: Common) {
                           <dd>{event.target_id ?? t("common-none")}</dd>
                           <dt>{t("audit-request-id")}</dt>
                           <dd>{event.request_id ?? t("common-none")}</dd>
+                          {event.bank_batch_id && (
+                            <>
+                              <dt>{t("audit-bank-batch-id")}</dt>
+                              <dd>{event.bank_batch_id}</dd>
+                            </>
+                          )}
                         </dl>
                       </details>
                     </td>

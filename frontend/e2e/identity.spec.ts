@@ -272,7 +272,10 @@ test("visual review of themes, fonts, roles and route permissions", async ({
       expect((await member.request.get("/api/v1/audit")).status()).toBe(403);
       await member.goto(role === "viewer" ? "/pnl" : "/operations");
       await expect(
-        member.getByRole("heading", { name: "Раздел в разработке" }),
+        member.getByRole("heading", {
+          name:
+            role === "viewer" ? "Раздел в разработке" : "Поступления за период",
+        }),
       ).toBeVisible();
       await capture(member, `03-${role}-light-1366x768`);
     } finally {
@@ -365,7 +368,7 @@ test("Russian shell, reload, two devices, secure cookie and logout", async ({
   );
   await login(page);
   await expect(
-    page.getByRole("heading", { name: "Раздел в разработке" }),
+    page.getByRole("heading", { name: "Поступления за период" }),
   ).toBeVisible();
   const navigation = page.getByRole("navigation");
   for (const section of [
