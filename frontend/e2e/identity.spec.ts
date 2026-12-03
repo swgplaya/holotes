@@ -447,7 +447,9 @@ test("administration, role denial, missing locale fallback and password change",
   await expect(
     page
       .getByRole("row")
-      .filter({ hasText: "e2e-viewer" })
+      .filter({
+        has: page.getByRole("cell", { name: "e2e-viewer", exact: true }),
+      })
       .getByRole("cell", { name: "Пользователь создан", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Выйти", exact: true }).click();
