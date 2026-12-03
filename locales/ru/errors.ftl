@@ -1,3 +1,6 @@
+### SPDX-License-Identifier: AGPL-3.0-only
+### SPDX-FileCopyrightText: 2026 swgplaya
+
 errors-unauthorized = Неверный логин или пароль
 errors-session = Сеанс завершён. Войдите снова.
 errors-forbidden = Недостаточно прав либо неверно указан текущий пароль.
@@ -17,3 +20,5 @@ errors-amount-overflow = Сумма выходит за поддерживаем
 errors-import-storage = Не удалось сохранить команду импорта в этой вкладке. Разрешите браузеру использовать хранилище сеанса и повторите попытку.
 errors-bank-capacity = Все слоты обработки выписок заняты. Повторите действие чуть позже.
 errors-bank-busy = Банковские данные сейчас изменяет другой запрос. Дождитесь его завершения и повторите действие.
+### SPDX-License-Identifier: AGPL-3.0-only
+### SPDX-FileCopyrightText: 2026 swgplaya

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 import js from "@eslint/js";
 import ts from "typescript-eslint";
 

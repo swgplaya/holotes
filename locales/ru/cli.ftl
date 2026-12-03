@@ -1,3 +1,6 @@
+### SPDX-License-Identifier: AGPL-3.0-only
+### SPDX-FileCopyrightText: 2026 swgplaya
+
 cli-usage = Команды: serve, migrate, initialize COMPANY LOGIN [TIME_ZONE], recover-admin LOGIN.
 cli-password = Пароль:
 cli-repeat-password = Повторите пароль:
@@ -16,3 +19,5 @@ cli-invalid-zone = Укажите действительный часовой п
 cli-admin-not-found = Активный администратор с таким логином отсутствует.
 cli-operation-failed = Административную операцию выполнить не удалось.
 cli-operation-complete = Административная операция выполнена.
+### SPDX-License-Identifier: AGPL-3.0-only
+### SPDX-FileCopyrightText: 2026 swgplaya

@@ -1,3 +1,7 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import type { Page } from "@playwright/test";
@@ -10,6 +14,43 @@ async function login(page: Page, name = "e2e-admin", secret = fixturePassword) {
   await page.getByLabel("Логин", { exact: true }).fill(name);
   await page.getByLabel("Пароль", { exact: true }).fill(secret);
   await page.getByRole("button", { name: "Войти", exact: true }).click();
+}
+
+async function expectSourceOffer(page: Page, baseURL: string) {
+  for (const [metadataPath, label] of [
+    ["/build-info.json", "Исходный код веб-интерфейса"],
+    ["/backend-build-info.json", "Исходный код сервера"],
+  ] as const) {
+    const metadataResponse = await page.request.get(
+      new URL(metadataPath, baseURL).toString(),
+    );
+    expect(metadataResponse.ok()).toBe(true);
+    const metadata = await metadataResponse.json();
+    expect(metadata.license).toBe("AGPL-3.0-only");
+    expect(metadata.buildId).toMatch(/^[a-f0-9]{64}$/);
+    expect(metadata.sourceSetId).toMatch(/^[a-f0-9]{64}$/);
+
+    const sourceResponse = await page.request.get(
+      new URL(metadata.sourceUrl, baseURL).toString(),
+    );
+    expect(sourceResponse.ok()).toBe(true);
+    const archive = await sourceResponse.body();
+    expect(createHash("sha256").update(archive).digest("hex")).toBe(
+      metadata.sourceSha256,
+    );
+
+    const offer = page.locator(".source-offer");
+    await expect(offer).toContainText(metadata.version);
+    await expect(offer).toContainText(metadata.buildId);
+    await expect(offer.getByRole("link", { name: label })).toHaveAttribute(
+      "href",
+      metadata.sourceUrl,
+    );
+  }
+  const offer = page.locator(".source-offer");
+  await expect(
+    offer.getByRole("link", { name: "Лицензия Holotes" }),
+  ).toHaveAttribute("href", "/LICENSE");
 }
 
 async function capture(page: Page, name: string) {
@@ -122,6 +163,7 @@ test("visual review of themes, fonts, roles and route permissions", async ({
   await expect(
     page.getByRole("heading", { name: "Вход", exact: true }),
   ).toBeVisible();
+  await expectSourceOffer(page, baseURL!);
   for (const theme of ["light", "dark"] as const) {
     await visualTheme(page, theme);
     await expect(
@@ -169,6 +211,7 @@ test("visual review of themes, fonts, roles and route permissions", async ({
   await page.setViewportSize({ width: 1920, height: 1080 });
 
   await login(page);
+  await expectSourceOffer(page, baseURL!);
   await expect(page.locator(".company-name")).toHaveText(
     "Бюро Северный Свет — Équipe Международных Финансов",
   );
@@ -234,6 +277,7 @@ test("visual review of themes, fonts, roles and route permissions", async ({
       const member = await context.newPage();
       await member.goto("/");
       await login(member, username, secret);
+      await expectSourceOffer(member, baseURL!);
       const navigation = member.getByRole("navigation");
       await expect(
         navigation.getByRole("link", { name: "P&L", exact: true }),
@@ -441,9 +485,42 @@ test("administration, role denial, missing locale fallback and password change",
   await page.getByLabel("Логин").fill("e2e-viewer");
   await page.getByLabel("Новый пароль", { exact: true }).fill(viewerSecret);
   await page.getByLabel("Повторите пароль", { exact: true }).fill(viewerSecret);
+  const creation = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/users" &&
+      response.request().method() === "POST",
+  );
   await page.getByRole("button", { name: "Создать" }).click();
-  await expect(page.getByRole("cell", { name: "e2e-viewer" })).toBeVisible();
+  const created = await creation;
+  expect(created.status()).toBe(201);
+  const viewerId = (await created.json()).id;
+  await expect(
+    page.getByRole("cell", { name: "e2e-viewer", exact: true }),
+  ).toBeVisible();
+  const audit = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/v1/audit",
+  );
   await page.getByRole("link", { name: "Журнал аудита" }).click();
+  const auditResponse = await audit;
+  expect(auditResponse.status()).toBe(200);
+  const auditPage = await auditResponse.json();
+  const ids: number[] = auditPage.events.map(
+    (event: { id: number }) => event.id,
+  );
+  expect(ids).toEqual([...new Set(ids)].sort((a, b) => b - a));
+  expect(auditPage.events).toContainEqual(
+    expect.objectContaining({ action: "user_created", target_id: viewerId }),
+  );
+  if (auditPage.next_before !== null) {
+    expect(auditPage.next_before).toBe(ids.at(-1));
+    const older = await page.request.get(
+      `/api/v1/audit?limit=30&before=${auditPage.next_before}`,
+    );
+    expect(older.ok()).toBe(true);
+    for (const event of (await older.json()).events) {
+      expect(event.id).toBeLessThan(auditPage.next_before);
+    }
+  }
   await expect(
     page
       .getByRole("row")

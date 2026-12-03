@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { ApiError, read, upload, write } from "./api";
 import { ErrorMessage } from "./error-message";

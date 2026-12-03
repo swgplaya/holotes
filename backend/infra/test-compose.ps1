@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
 # Requires a local Docker Desktop Linux engine. Owns only the project created here.
 param(
     [string]$Docker = 'docker', [string]$Context = 'desktop-linux',

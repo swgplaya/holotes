@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 use holotes_application::banking::{parse_statement, sha256};
 use serde_json::{Value, json};
 

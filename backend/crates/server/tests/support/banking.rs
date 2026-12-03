@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 use super::{
     Body, ORIGIN, PASSWORD, Pool, Request, Router, ServiceExt, StatusCode, create, get, modify,
     proof, sign_in, to_bytes,

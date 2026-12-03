@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 use crate::identity::{Access, IdentityStore};
 use holotes_application::{
     banking::{BankRow, PARSER_VERSION, PreparedStatement, business_date, sha256},

@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 import { spawn, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
@@ -291,6 +294,24 @@ async function exerciseUi() {
     "--grep-invert",
     "setup is informational|release import measurements",
   );
+  const createdViewer = run(
+    "exec",
+    "-T",
+    "db",
+    "psql",
+    "-XAt",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-U",
+    "holotes_bootstrap",
+    "-d",
+    "holotes_dev",
+    "-c",
+    "SELECT count(*) FROM holotes.users u JOIN holotes.audit_events e ON e.target_id=u.id WHERE u.login='e2e-viewer' AND e.action='user_created'",
+  ).trim();
+  if (createdViewer !== "1") {
+    throw new Error("Expected one persisted user_created event for e2e-viewer");
+  }
   // The benchmark adds audit events and users. Run it after assertions that
   // inspect the first page of the functional fixture's audit history.
   if (["1", "heavy"].includes(process.env.HOLOTES_BANK_BENCH))

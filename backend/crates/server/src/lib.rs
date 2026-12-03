@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 pub mod config;
 pub mod identity;
 pub mod password;
@@ -73,7 +76,33 @@ pub fn product_router(
 ) -> Router {
     bounded(health_router(probe), config)
         .nest("/api/v1", identity::routes(identity, config))
+        .route("/backend-build-info.json", get(backend_build_info))
+        .route("/backend-source.tar.gz", get(backend_source))
         .layer(middleware::from_fn(request_id))
+}
+
+async fn backend_build_info() -> Response {
+    source_artifact("backend-build-info.json", "application/json").await
+}
+
+async fn backend_source() -> Response {
+    source_artifact("holotes-corresponding-source.tar.gz", "application/gzip").await
+}
+
+async fn source_artifact(name: &str, media_type: &'static str) -> Response {
+    let path = std::path::Path::new("/usr/share/doc/holotes").join(name);
+    match tokio::fs::read(path).await {
+        Ok(bytes) => (
+            [
+                ("content-type", media_type),
+                ("cache-control", "no-store"),
+                ("x-content-type-options", "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    }
 }
 
 fn health_router(probe: Arc<dyn ReadinessProbe>) -> Router {

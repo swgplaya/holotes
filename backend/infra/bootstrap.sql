@@ -1,3 +1,5 @@
+-- SPDX-License-Identifier: AGPL-3.0-only
+-- SPDX-FileCopyrightText: 2026 swgplaya
 -- Run once as bootstrap owner in a fresh dedicated database.
 \getenv migrator_password HOLOTES_DB_MIGRATOR_PASSWORD
 \getenv runtime_password HOLOTES_DB_RUNTIME_PASSWORD

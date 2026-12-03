@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 use super::{Api, Code, Context, Identity, Reply};
 use axum::{
     Json, Router,

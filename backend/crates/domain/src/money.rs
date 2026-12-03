@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 //! Exact monetary facts and checked accumulation.
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

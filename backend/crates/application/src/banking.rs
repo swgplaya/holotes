@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 //! T-Business statement normalization and banking contracts.
 
 use holotes_domain::money::{Currency, MoneyError, bank_magnitude};

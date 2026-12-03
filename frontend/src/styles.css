@@ -1,3 +1,5 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* SPDX-FileCopyrightText: 2026 swgplaya */
 @font-face {
   font-family: Inter;
   src: url("/fonts/InterVariable.woff2") format("woff2");
@@ -163,9 +165,15 @@ button:hover:not(:disabled) {
   background: transparent;
 }
 .welcome {
+  position: relative;
   display: grid;
   min-height: 100dvh;
-  grid-template-rows: auto minmax(min-content, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+}
+.welcome > .source-offer {
+  position: fixed;
+  inset: auto 0 0;
+  background: var(--bg);
 }
 .welcome-brand,
 .toolbar {
@@ -339,6 +347,32 @@ nav a:focus-visible,
   width: 100%;
   padding: clamp(var(--s4), 3vw, var(--s6));
 }
+.source-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s2) var(--s4);
+  min-width: 0;
+  padding: var(--s2) var(--s5);
+  border-top: var(--border);
+  color: var(--muted);
+  font-size: var(--size-small);
+}
+.source-offer code {
+  font-family: ui-monospace, "Cascadia Code", Consolas, monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+.source-offer a {
+  color: var(--action);
+  text-underline-offset: 2px;
+}
+.source-offer a:focus-visible {
+  outline-offset: 2px;
+}
+.source-offer p {
+  flex-basis: 100%;
+}
 .settings-page {
   max-width: 1120px;
 }
@@ -467,6 +501,17 @@ dialog::backdrop {
   .page {
     grid-row: 2;
     padding: var(--s4) var(--s3);
+  }
+  .source-offer {
+    padding: var(--s2) var(--s3);
+  }
+}
+@media (max-height: 640px) {
+  .welcome {
+    grid-template-rows: auto minmax(0, 1fr) auto;
+  }
+  .welcome > .source-offer {
+    position: static;
   }
 }
 .bank-operations {

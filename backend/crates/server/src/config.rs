@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 use holotes_application::identity::SessionPolicy;
 use holotes_postgres::{DatabaseConfig, DatabaseRole, DatabaseTls};
 use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr, time::Duration};

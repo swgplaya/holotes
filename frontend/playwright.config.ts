@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 import { defineConfig } from "@playwright/test";
 
 const baseURL = process.env.HOLOTES_E2E_URL;

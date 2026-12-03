@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 //! Storage-independent readiness contract.
 use holotes_domain::SchemaVersion;
 use std::{future::Future, pin::Pin};

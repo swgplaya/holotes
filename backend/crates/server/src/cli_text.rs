@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 use fluent_bundle::{FluentBundle, FluentResource};
 
 pub fn text(key: &str) -> String {

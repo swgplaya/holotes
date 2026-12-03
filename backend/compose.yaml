@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+
 name: holotes-foundation-dev
 
 x-backend: &backend
@@ -5,6 +8,9 @@ x-backend: &backend
   build:
     context: ..
     dockerfile: backend/Dockerfile
+    args:
+      HOLOTES_VERSION: ${HOLOTES_VERSION:-0.1.0}
+      HOLOTES_SOURCE_REPOSITORY: ${HOLOTES_SOURCE_REPOSITORY:-https://github.com/swgplaya/holotes}
   security_opt: [no-new-privileges:true]
   cap_drop: [ALL]
 
@@ -71,6 +77,10 @@ services:
     build:
       context: ..
       dockerfile: frontend/Dockerfile
+      args:
+        HOLOTES_VERSION: ${HOLOTES_VERSION:-0.1.0}
+        HOLOTES_SOURCE_REPOSITORY: ${HOLOTES_SOURCE_REPOSITORY:-https://github.com/swgplaya/holotes}
+        HOLOTES_SOURCE_OFFER_URL: ${HOLOTES_SOURCE_OFFER_URL:-/source.tar.gz}
     ports:
       - "127.0.0.1:${HOLOTES_HOST_PORT:-18080}:443"
     depends_on:

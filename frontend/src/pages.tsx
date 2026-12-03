@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { read, write } from "./api";

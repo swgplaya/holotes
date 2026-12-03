@@ -1,9 +1,13 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 import { createRoot } from "react-dom/client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { ApiError, read, write } from "./api";
 import type { Account, User } from "./api";
 import { i18n } from "./i18n";
+import { parseBuildInfo } from "./source-info";
 import { ErrorMessage } from "./error-message";
 import { Audit, Profile, Users } from "./pages";
 import { Imports, Operations } from "./banking";
@@ -40,6 +44,66 @@ const groups = [
     ],
   },
 ] as const;
+
+type Translator = ReturnType<typeof i18n>["t"];
+
+function SourceOffer({ t }: { t: Translator }) {
+  const [builds, setBuilds] = useState<
+    Partial<Record<"frontend" | "backend", ReturnType<typeof parseBuildInfo>>>
+  >({});
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function load(component: "frontend" | "backend", path: string) {
+      try {
+        const response = await fetch(path, {
+          cache: "no-store",
+          credentials: "same-origin",
+          signal: controller.signal,
+        });
+        if (!response.ok) return;
+        const info = parseBuildInfo(await response.json());
+        if (!controller.signal.aborted)
+          setBuilds((current) => ({ ...current, [component]: info }));
+      } catch {
+        // A missing component offer cannot be replaced with another build.
+      }
+    }
+    void load("frontend", "/build-info.json");
+    void load("backend", "/backend-build-info.json");
+    return () => controller.abort();
+  }, []);
+
+  if (!builds.frontend && !builds.backend) return null;
+
+  return (
+    <footer className="source-offer" aria-label={t("source-offer-label")}>
+      {(["frontend", "backend"] as const).map((component) => {
+        const build = builds[component];
+        if (!build) return null;
+        return (
+          <div key={component}>
+            <a href={build.sourceUrl} download>
+              {t(component === "frontend" ? "source-web" : "source-server")}
+            </a>{" "}
+            <span>
+              {t("source-version")}: <code>{build.version}</code>
+            </span>{" "}
+            <span>
+              {t("source-build-id")}: <code>{build.buildId}</code>
+            </span>{" "}
+            <span>
+              {t("source-archive-sha")}: <code>{build.sourceSha256}</code>
+            </span>
+          </div>
+        );
+      })}
+      <a href="/LICENSE">{t("source-license")}</a>
+      <a href="/THIRD_PARTY_NOTICES.md">{t("source-third-party")}</a>
+      <p>{t("source-license-notice")}</p>
+    </footer>
+  );
+}
 
 type Screen = "loading" | "setup" | "login" | "ready" | "offline";
 
@@ -266,6 +330,7 @@ function App() {
             </form>
           )}
         </main>
+        <SourceOffer t={t} />
       </div>
     );
   }
@@ -401,6 +466,7 @@ function App() {
           <ErrorMessage error={error} t={t} />
           {content}
         </main>
+        <SourceOffer t={t} />
       </div>
     </div>
   );

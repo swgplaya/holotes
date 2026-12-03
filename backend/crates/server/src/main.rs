@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 use holotes_domain::identity::{normalize_login, valid_password, weak_password};
 use holotes_postgres::identity::IdentityStore;
 use holotes_postgres::{DatabaseRole, PostgresReadiness, migrate};

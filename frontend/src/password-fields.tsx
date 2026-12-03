@@ -1,3 +1,6 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
 import { useId, useState } from "react";
 import { ApiError } from "./api";
 import type { Translate } from "./format";

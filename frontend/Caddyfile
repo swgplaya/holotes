@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+
 {
 	admin off
 	auto_https disable_redirects
@@ -6,6 +9,8 @@
 
 https://localhost {
 	tls internal
+    @buildArtifacts path /build-info.json /source.tar.gz /backend-build-info.json /backend-source.tar.gz /LICENSE /THIRD_PARTY_NOTICES.md
+    header @buildArtifacts Cache-Control "no-store"
 	header {
 		-Server
 		Content-Security-Policy "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; object-src 'none'"
@@ -14,7 +19,7 @@ https://localhost {
 		Referrer-Policy no-referrer
 		Permissions-Policy "camera=(), microphone=(), geolocation=()"
 	}
-	@backend path /api/v1 /api/v1/* /health/live /health/ready
+	@backend path /api/v1 /api/v1/* /health/live /health/ready /backend-build-info.json /backend-source.tar.gz
 	handle @backend {
 		reverse_proxy server:8080
 	}

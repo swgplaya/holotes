@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
 # Windows integration test. Start a fresh cluster using installed PostgreSQL binaries.
 param(
     [Parameter(Mandatory)][string]$PgBin,

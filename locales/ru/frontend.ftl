@@ -1,4 +1,16 @@
+### SPDX-License-Identifier: AGPL-3.0-only
+### SPDX-FileCopyrightText: 2026 swgplaya
+
 app-loading = Загрузка…
+source-offer-label = Сведения об этой сборке
+source-version = Версия
+source-build-id = Идентификатор сборки
+source-archive-sha = SHA-256 архива
+source-web = Исходный код веб-интерфейса
+source-server = Исходный код сервера
+source-license = Лицензия Holotes
+source-third-party = Уведомления о сторонних компонентах
+source-license-notice = HOLOTES распространяется по GNU AGPL v3.0-only без каких-либо гарантий. Вы можете изучить лицензию и получить исходный код этой сборки.
 login-title = Вход
 login-submit = Войти
 login-login = Логин

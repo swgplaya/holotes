@@ -1,4 +1,7 @@
 # Overlay for the disposable Compose validator. Generated certs are supplied as a bind mount.
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+
 services:
   db:
     entrypoint:
