@@ -18,7 +18,11 @@ async fn main() -> ExitCode {
                 .with_span_list(false)
                 .with_target(false),
         )
-        .with(Targets::new().with_target("holotes_server", tracing::Level::INFO))
+        .with(
+            Targets::new()
+                .with_target("holotes_server", tracing::Level::INFO)
+                .with_target("holotes_postgres::banking", tracing::Level::INFO),
+        )
         .init();
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
     let role = match args.as_slice() {

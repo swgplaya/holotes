@@ -10,6 +10,8 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
 
+#[path = "banking.rs"]
+mod banking;
 const ORIGIN: &str = "https://holotes.test";
 const PASSWORD: &str = "test-fixture-passphrase";
 const NEW_PASSWORD: &str = "updated-fixture-passphrase";
@@ -669,6 +671,7 @@ pub async fn exercise(
 
     concurrent_identity_contract(&router, admin, &migration).await;
     admin_changes_during_login(&router, admin).await;
+    banking::exercise(&router, admin, &migration).await;
 
     sqlx::query("ALTER TABLE holotes.audit_events ADD CHECK (action <> 'user_created') NOT VALID")
         .execute(&migration)

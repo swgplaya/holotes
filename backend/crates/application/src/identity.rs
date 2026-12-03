@@ -6,6 +6,7 @@ use uuid::Uuid;
 pub enum Error {
     Unavailable,
     Invalid,
+    AmountOverflow,
     InvalidPasswordLength,
     Unauthorized,
     Forbidden,
@@ -13,6 +14,8 @@ pub enum Error {
     Conflict,
     LastAdministrator,
     RateLimited,
+    BankCapacity,
+    BankBusy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -108,6 +111,7 @@ pub struct AuditEvent {
     pub target_id: Option<Uuid>,
     pub target_login: Option<String>,
     pub request_id: Option<String>,
+    pub bank_batch_id: Option<Uuid>,
     pub occurred_at: i64,
 }
 

@@ -10,3 +10,5 @@
 !locales/
 !locales/ru/
 !locales/ru/cli.ftl
+!demo_data/
+!demo_data/tbank_demo_statement.csv

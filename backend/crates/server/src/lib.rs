@@ -71,10 +71,9 @@ pub fn product_router(
     probe: Arc<dyn ReadinessProbe>,
     identity: identity::Identity,
 ) -> Router {
-    protect(
-        health_router(probe).nest("/api/v1", identity::routes(identity)),
-        config,
-    )
+    bounded(health_router(probe), config)
+        .nest("/api/v1", identity::routes(identity, config))
+        .layer(middleware::from_fn(request_id))
 }
 
 fn health_router(probe: Arc<dyn ReadinessProbe>) -> Router {
@@ -93,13 +92,16 @@ pub fn internal_router(config: &HttpConfig) -> Router {
 }
 
 fn protect(router: Router, config: &HttpConfig) -> Router {
+    bounded(router, config).layer(middleware::from_fn(request_id))
+}
+
+fn bounded(router: Router, config: &HttpConfig) -> Router {
     router
         .layer(RequestBodyLimitLayer::new(config.max_body_bytes))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::GATEWAY_TIMEOUT,
             config.request_timeout,
         ))
-        .layer(middleware::from_fn(request_id))
 }
 
 async fn request_id(mut request: Request, next: Next) -> Response {

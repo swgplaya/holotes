@@ -5,6 +5,7 @@ COPY backend/crates ./crates
 COPY locales/ru/cli.ftl /workspace/locales/ru/cli.ftl
 
 FROM source AS verify
+COPY demo_data/tbank_demo_statement.csv /workspace/demo_data/tbank_demo_statement.csv
 RUN cargo test --workspace --locked
 
 FROM source AS msrv

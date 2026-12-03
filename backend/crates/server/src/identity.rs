@@ -16,6 +16,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
+mod banking;
+
 const SESSION: &str = "__Host-holotes_session";
 const CSRF: &str = "__Host-holotes_csrf";
 
@@ -26,6 +28,7 @@ pub struct Identity {
     origin: String,
     passwords: Passwords,
     dummy: String,
+    import_slots: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl Identity {
@@ -43,12 +46,13 @@ impl Identity {
             origin,
             passwords,
             dummy,
+            import_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 }
 
-pub fn routes(identity: Identity) -> Router {
-    Router::new()
+pub fn routes(identity: Identity, config: &crate::config::HttpConfig) -> Router {
+    let standard = Router::new()
         .route("/auth/status", get(status))
         .route("/auth/csrf", get(csrf))
         .route("/auth/login", post(login))
@@ -61,7 +65,17 @@ pub fn routes(identity: Identity) -> Router {
         .route("/users/{id}", axum::routing::patch(update))
         .route("/users/{id}/password", post(reset))
         .route("/audit", get(audit))
-        .fallback(|| async { Api(Error::NotFound) })
+        .merge(banking::read_and_delete_routes())
+        .fallback(|| async { Api(Error::NotFound) });
+    standard
+        .layer(tower_http::limit::RequestBodyLimitLayer::new(
+            config.max_body_bytes,
+        ))
+        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
+            StatusCode::GATEWAY_TIMEOUT,
+            config.request_timeout,
+        ))
+        .merge(banking::write_routes())
         .layer(middleware::from_fn_with_state(
             identity.clone(),
             browser_boundary,
@@ -82,6 +96,7 @@ impl IntoResponse for Api {
         let (status, code) = match self.0 {
             Error::Unavailable => (StatusCode::SERVICE_UNAVAILABLE, "identity_unavailable"),
             Error::Invalid => (StatusCode::BAD_REQUEST, "invalid_input"),
+            Error::AmountOverflow => (StatusCode::UNPROCESSABLE_ENTITY, "amount_overflow"),
             Error::InvalidPasswordLength => (StatusCode::BAD_REQUEST, "invalid_password_length"),
             Error::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Error::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
@@ -89,6 +104,8 @@ impl IntoResponse for Api {
             Error::Conflict => (StatusCode::CONFLICT, "conflict"),
             Error::LastAdministrator => (StatusCode::CONFLICT, "last_administrator"),
             Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            Error::BankCapacity => (StatusCode::TOO_MANY_REQUESTS, "bank_capacity"),
+            Error::BankBusy => (StatusCode::SERVICE_UNAVAILABLE, "bank_busy"),
         };
         (status, Json(Code { code })).into_response()
     }

@@ -135,7 +135,7 @@ try {
     Assert ($LASTEXITCODE -ne 0 -and ($denied -join ' ') -match '42501') 'Runtime DDL did not yield insufficient_privilege'
     Admin-Sql 'UPDATE holotes.system_metadata SET schema_version=99'
     Wait-Health 'ready' 503 'schema_incompatible'
-    Admin-Sql 'UPDATE holotes.system_metadata SET schema_version=2'
+    Admin-Sql 'UPDATE holotes.system_metadata SET schema_version=3'
     Wait-Health 'ready' 200 'ready'
     Compose @('stop','db')
     Wait-Health 'live' 200 'live'

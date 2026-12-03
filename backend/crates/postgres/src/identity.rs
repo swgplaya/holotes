@@ -239,7 +239,10 @@ impl IdentityStore {
         Ok(())
     }
 
-    async fn principal_on(conn: &mut PgConnection, access: &Access<'_>) -> Result<Principal> {
+    pub(crate) async fn principal_on(
+        conn: &mut PgConnection,
+        access: &Access<'_>,
+    ) -> Result<Principal> {
         let query = format!("WITH touched AS (
             UPDATE holotes.sessions s SET last_seen_at=GREATEST(s.last_seen_at,clock_timestamp())
             FROM holotes.users u WHERE u.id=s.user_id AND u.active
@@ -490,7 +493,7 @@ impl IdentityStore {
             .await?
             .user
             .require_admin()?;
-        let rows = sqlx::query("SELECT e.id,e.action,e.actor_id,e.target_id,e.request_id,
+        let rows = sqlx::query("SELECT e.id,e.action,e.actor_id,e.target_id,e.request_id,e.bank_batch_id,
             actor.login AS actor_login,target.login AS target_login,extract(epoch from e.occurred_at)::bigint AS occurred_at
             FROM holotes.audit_events e
             LEFT JOIN holotes.users actor ON actor.id=e.actor_id
@@ -508,6 +511,7 @@ impl IdentityStore {
                 target_id: r.get("target_id"),
                 target_login: r.get("target_login"),
                 request_id: r.get("request_id"),
+                bank_batch_id: r.get("bank_batch_id"),
                 occurred_at: r.get("occurred_at"),
             })
             .collect())

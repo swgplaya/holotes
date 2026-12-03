@@ -35,7 +35,7 @@ async fn postgres_foundation() {
         public: "127.0.0.1:8080".parse().unwrap(),
         internal: None,
         max_body_bytes: 4096,
-        request_timeout: Duration::from_secs(4),
+        request_timeout: Duration::from_secs(8),
         readiness_timeout: Duration::from_secs(3),
         shutdown_timeout: Duration::from_secs(1),
     };
@@ -62,7 +62,23 @@ async fn postgres_foundation() {
     let body = axum::body::to_bytes(before.into_body(), 128).await.unwrap();
     assert_eq!(body.as_ref(), br#"{"code":"schema_incompatible"}"#);
 
-    migrate(&migration).await.expect("first migration");
+    let up_to_identity = sqlx::migrate!("../postgres/migrations");
+    up_to_identity
+        .run_to(2, &migration)
+        .await
+        .expect("create Identity v2");
+    sqlx::query("INSERT INTO holotes.audit_events(action) VALUES ('login_failed')")
+        .execute(&migration)
+        .await
+        .unwrap();
+    assert_eq!(
+        response("/health/ready").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    migrate(&migration).await.expect("upgrade Identity");
+    let preserved: i64 = sqlx::query_scalar("SELECT count(*) FROM holotes.audit_events WHERE action='login_failed' AND bank_batch_id IS NULL")
+        .fetch_one(&migration).await.unwrap();
+    assert_eq!(preserved, 1);
     migrate(&migration).await.expect("idempotent repeat");
     let ready = response("/health/ready").await.unwrap();
     assert_eq!(ready.status(), StatusCode::OK);
@@ -71,7 +87,7 @@ async fn postgres_foundation() {
         .fetch_one(&runtime)
         .await
         .unwrap();
-    assert_eq!(count, 2);
+    assert_eq!(count, 3);
     let version: String = sqlx::query_scalar("SHOW server_version")
         .fetch_one(&runtime)
         .await
@@ -89,6 +105,10 @@ async fn postgres_foundation() {
         "SET ROLE holotes_migrator",
         "UPDATE holotes.audit_events SET action='logout'",
         "DELETE FROM holotes.audit_events",
+        "DELETE FROM holotes.original_files",
+        "UPDATE holotes.original_files SET content=''::bytea",
+        "DELETE FROM holotes.command_receipts",
+        "UPDATE holotes.bank_transactions SET amount_minor=0",
         "TRUNCATE holotes.audit_events",
         "UPDATE holotes.users SET login='renamed'",
         "DELETE FROM holotes.users",
@@ -117,7 +137,7 @@ async fn postgres_foundation() {
         response("/health/ready").await.unwrap().status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
-    sqlx::query("UPDATE holotes.system_metadata SET schema_version = 2")
+    sqlx::query("UPDATE holotes.system_metadata SET schema_version = 3")
         .execute(&migration)
         .await
         .unwrap();

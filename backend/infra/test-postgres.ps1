@@ -1,7 +1,8 @@
 # Windows integration test. Start a fresh cluster using installed PostgreSQL binaries.
 param(
     [Parameter(Mandatory)][string]$PgBin,
-    [string]$Cargo = 'cargo'
+    [string]$Cargo = 'cargo',
+    [switch]$Release
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -48,7 +49,9 @@ try {
     $env:HOLOTES_TEST_DB_PORT = "$port"
     Push-Location $root
     try {
-        Invoke-Checked $Cargo @('test','--locked','-p','holotes-server','--test','postgres','--','--ignored','--nocapture')
+        $arguments = @('test','--locked','-p','holotes-server','--test','postgres')
+        if ($Release) { $arguments += '--release' }
+        Invoke-Checked $Cargo ($arguments + @('--','--ignored','--nocapture'))
     } finally { Pop-Location }
 } finally {
     try {
