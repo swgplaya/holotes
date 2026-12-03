@@ -136,14 +136,28 @@ async function visualTheme(page: Page, theme: "light" | "dark") {
 }
 
 async function expectCenteredLogin(page: Page) {
+  const footer = page.locator(".welcome > .source-offer");
+  await expect(
+    footer.getByRole("link", { name: "Исходный код сервера" }),
+  ).toBeVisible();
+  await expect(
+    footer.getByRole("link", { name: "Исходный код веб-интерфейса" }),
+  ).toBeVisible();
   const header = await page.locator(".welcome-brand").boundingBox();
   const card = await page.locator(".login-card").boundingBox();
   const screen = page.viewportSize();
   if (!header || !card || !screen) throw new Error("Missing login layout");
+  const footerBounds = await footer.boundingBox();
+  if (!footerBounds) throw new Error("Missing source offer layout");
+  const footerInFlow = await footer.evaluate(
+    (element) => getComputedStyle(element).position === "static",
+  );
+  const availableBottom = footerInFlow ? footerBounds.y : screen.height;
   expect(Math.abs(card.x + card.width / 2 - screen.width / 2)).toBeLessThan(2);
   expect(
-    Math.abs(card.y + card.height / 2 - (screen.height + header.height) / 2),
+    Math.abs(card.y + card.height / 2 - (availableBottom + header.height) / 2),
   ).toBeLessThan(2);
+  expect(card.y + card.height).toBeLessThanOrEqual(footerBounds.y);
 }
 
 test("visual review of themes, fonts, roles and route permissions", async ({
@@ -591,6 +605,12 @@ test("mobile navigation, two themes and backend timeout state", async ({
   await page.setViewportSize({ width: 390, height: 844 });
   await page.emulateMedia({ colorScheme: "light" });
   await page.goto("/");
+  await expect(
+    page.getByRole("link", { name: "Исходный код сервера" }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("link", { name: "Исходный код веб-интерфейса" }),
+  ).toBeVisible();
   await login(page);
   await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
   await page.getByRole("button", { name: "Оформление" }).click();
