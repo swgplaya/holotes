@@ -112,8 +112,12 @@ try {
     }
     Wait-Health 'live' 200 'live'
     Wait-Health 'ready' 200 'ready'
+    $migrationVersions = (Admin-Sql 'SELECT version FROM holotes._sqlx_migrations WHERE success ORDER BY version') -join ','
+    Assert ($migrationVersions -eq '1,2,3') "Expected successful migrations 1,2,3, got $migrationVersions"
+    $historyQuery = 'SELECT * FROM holotes._sqlx_migrations ORDER BY version'
+    $migrationHistory = (Admin-Sql $historyQuery) -join "`n"
     Compose @('run','--rm','--no-deps','migrate')
-    Assert ((Admin-Sql 'SELECT count(*) FROM holotes._sqlx_migrations').Trim() -eq '2') 'Migration history differs after retry'
+    Assert (((Admin-Sql $historyQuery) -join "`n") -ceq $migrationHistory) 'Migration history differs after retry'
     Admin-Sql 'SHOW server_version'
     $marker = (Admin-Sql 'SELECT initialized_at FROM holotes.system_metadata').Trim()
     $server = (Compose @('ps','-q','server')).Trim()
