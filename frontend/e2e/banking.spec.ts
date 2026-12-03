@@ -63,7 +63,10 @@ async function importing(
   page: Page,
   inserted: number,
   duplicates: number,
-  afterConfirm?: () => Promise<void>,
+  confirmation?: {
+    before: () => Promise<void>;
+    after: () => Promise<void>;
+  },
 ) {
   if (inserted > 0) {
     const chooser = page.waitForEvent("filechooser");
@@ -90,15 +93,30 @@ async function importing(
   await expect(
     page.getByText("Выбран файл: tbank_demo_statement.csv"),
   ).toBeVisible();
+  const uploaded = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/imports/previews" &&
+      response.request().method() === "POST",
+  );
   await page.getByRole("button", { name: "Предпросмотр выписки" }).click();
-  await expect(
-    page.getByText(
-      "Исходных строк: 877. Подготовлено операций: 877. Показано: 20.",
-    ),
-  ).toBeVisible();
+  const response = await uploaded;
+  if (!response.ok()) {
+    const body = await response.json().catch(() => undefined);
+    const code = /^[a-z_]{1,60}$/.test(body?.code) ? body.code : "unknown";
+    const requestId = response.headers()["x-request-id"];
+    throw new Error(
+      `Bank preview returned HTTP ${response.status()} (${code}, request ${requestId ?? "unavailable"})`,
+    );
+  }
+  const previewCount = page.getByText(/^Исходных строк:/);
+  await expect(previewCount).toBeVisible();
+  await expect(previewCount).toHaveText(
+    "Исходных строк: 877. Подготовлено операций: 877. Показано: 20.",
+  );
   if (inserted === 877) await snapshot(page, "banking-import-preview-light");
+  await confirmation?.before();
   await page.getByRole("button", { name: "Подтвердить импорт" }).click();
-  await afterConfirm?.();
+  await confirmation?.after();
   await expect(
     page.getByRole("status").filter({
       hasText:
@@ -178,46 +196,55 @@ test("statement, financial totals, RBAC and batch removal", async ({
   let firstUrl = "";
   let key = "";
   let attempts = 0;
-  await page.route(
-    "**/api/v1/imports/previews/*/confirm",
-    async (route) => {
-      firstUrl = route.request().url();
-      const currentKey = route.request().headers()["idempotency-key"] ?? "";
-      if (++attempts === 1) {
-        key = currentKey;
-        await route.fulfill({ status: 503, json: { code: "bank_busy" } });
-        return;
-      }
-      expect(currentKey).toBe(key);
-      const accepted = await route.fetch();
-      expect(accepted.status()).toBe(200);
-      firstReceipt = await accepted.json();
-      await route.abort("connectionreset");
+  const interceptConfirmation = async () => {
+    await page.route(
+      "**/api/v1/imports/previews/*/confirm",
+      async (route) => {
+        firstUrl = route.request().url();
+        const currentKey = route.request().headers()["idempotency-key"] ?? "";
+        if (++attempts === 1) {
+          key = currentKey;
+          await route.fulfill({ status: 503, json: { code: "bank_busy" } });
+          return;
+        }
+        expect(currentKey).toBe(key);
+        const accepted = await route.fetch();
+        expect(accepted.status()).toBe(200);
+        firstReceipt = await accepted.json();
+        await route.abort("connectionreset");
+      },
+      { times: 2 },
+    );
+  };
+  await importing(page, 877, 0, {
+    before: interceptConfirmation,
+    after: async () => {
+      await expect(page.getByRole("alert")).toContainText(
+        "Банковские данные сейчас изменяет другой запрос.",
+      );
+      const lost = page.waitForEvent("requestfailed", {
+        predicate: (request) => request.url() === firstUrl,
+      });
+      await page
+        .getByRole("button", { name: "Повторить подтверждение" })
+        .click();
+      await lost;
+      await expect(
+        page.getByRole("button", { name: "Повторить подтверждение" }),
+      ).toBeVisible();
+      await page.reload();
+      await expect(
+        page.getByText(/Ответ на подтверждение импорта ещё не получен/),
+      ).toBeVisible();
+      const replay = page.waitForResponse(
+        (response) => response.url() === firstUrl,
+      );
+      await page
+        .getByRole("button", { name: "Повторить подтверждение" })
+        .click();
+      expect((await replay).request().headers()["idempotency-key"]).toBe(key);
+      expect(await (await replay).json()).toEqual(firstReceipt);
     },
-    { times: 2 },
-  );
-  await importing(page, 877, 0, async () => {
-    await expect(page.getByRole("alert")).toContainText(
-      "Банковские данные сейчас изменяет другой запрос.",
-    );
-    const lost = page.waitForEvent("requestfailed", {
-      predicate: (request) => request.url() === firstUrl,
-    });
-    await page.getByRole("button", { name: "Повторить подтверждение" }).click();
-    await lost;
-    await expect(
-      page.getByRole("button", { name: "Повторить подтверждение" }),
-    ).toBeVisible();
-    await page.reload();
-    await expect(
-      page.getByText(/Ответ на подтверждение импорта ещё не получен/),
-    ).toBeVisible();
-    const replay = page.waitForResponse(
-      (response) => response.url() === firstUrl,
-    );
-    await page.getByRole("button", { name: "Повторить подтверждение" }).click();
-    expect((await replay).request().headers()["idempotency-key"]).toBe(key);
-    expect(await (await replay).json()).toEqual(firstReceipt);
   });
   expect(key).not.toBe("");
   const retry = async () => {
