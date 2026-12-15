@@ -108,3 +108,11 @@ jobs:
             printf '::error title=Isolated HTTPS setup::%s\n' "$detail"
           fi
           exit 1
+      - name: Upload sanitized Linux integration diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-integration-diagnostics
+          path: backend/.test-data/holotes-check-*/cargo-*.log
+          if-no-files-found: ignore
+          include-hidden-files: true

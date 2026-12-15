@@ -55,6 +55,14 @@ function Safe-Text([string]$Text) {
     }
     $Text -replace '(?im)^.*(?:__Host-holotes_|\$argon2id|authorization:|set-cookie:).*$', '[redacted]'
 }
+function Get-PhaseDiagnostics([string]$Path, [string]$Phase) {
+    $content = Get-Content -LiteralPath $Path -Raw -ErrorAction SilentlyContinue
+    if (!$content) { return $null }
+    $escaped = [regex]::Escape($Phase)
+    $match = [regex]::Match($content, "(?ms)^\[$escaped\]\r?\n(.*?)(?=^\[|\z)")
+    if ($match.Success) { return $match.Groups[1].Value.TrimEnd() }
+    return $null
+}
 function Write-Ownership([System.Collections.IDictionary]$Record) {
     Add-Content -LiteralPath (Join-Path $scratch 'ownership.jsonl') -Value ($Record | ConvertTo-Json -Compress -Depth 7)
 }
@@ -112,11 +120,28 @@ function Compose([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0),
     $mutation = if ($operation -in @('up','run','start','build','restart')) { $phase }
     Engine ($compose + $Arguments) -Ms $Ms -Allowed $Allowed -Raw:$Raw -Mutation $mutation -Phase $phase
 }
-function Invoke-Probe([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0)) {
+function Invoke-Probe([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0), [string]$FailureName) {
     $name = "$project-probe-$([guid]::NewGuid().ToString('N'))"
     $owned.Add([ordered]@{ Type = 'container'; Name = $name; State = 'intent'; Label = $runLabel })
     Write-Ownership $owned[$owned.Count - 1]
-    Engine (@('run','--rm','--name',$name,'--label',$runLabel) + $Arguments) -Ms $Ms -Allowed $Allowed -Resource $name
+    $phase = if ($FailureName) { "Cargo test $FailureName" } else { $null }
+    try {
+        Engine (@('run','--rm','--name',$name,'--label',$runLabel) + $Arguments) -Ms $Ms -Allowed $Allowed -Resource $name -Phase $phase
+    } catch {
+        if ($FailureName) {
+            foreach ($stream in @('stderr','stdout')) {
+                $path = Join-Path $scratch "process-$stream.log"
+                $diagnostics = Get-PhaseDiagnostics $path $phase
+                if ($diagnostics) {
+                    $clean = Safe-Text $diagnostics
+                    $artifact = Join-Path $scratch "cargo-$FailureName.$stream.log"
+                    Set-Content -LiteralPath $artifact -Value $clean
+                    Write-Output "Cargo test '$FailureName' $stream (sanitized)`n$clean"
+                }
+            }
+        }
+        throw
+    }
 }
 function Use-Artifact([string]$Target, [string]$Image, [string]$EngineId) {
     $vars = @{
@@ -308,7 +333,7 @@ function Test-RustPostgres([string]$DbContainer) {
         }
         $output = Invoke-Probe @('--pull','never','--network',"container:$DbContainer",
             '-e','HOLOTES_TEST_DB_PORT=5432','-e','HOLOTES_DB_RUNTIME_PASSWORD','-e','HOLOTES_DB_MIGRATOR_PASSWORD',
-            $VerifyImage,'cargo','test','--offline','--locked','-p','holotes-server','--test','postgres',$test,'--','--exact','--ignored','--nocapture') -Ms 1200000
+            $VerifyImage,'cargo','test','--offline','--locked','-p','holotes-server','--test','postgres',$test,'--','--exact','--ignored','--nocapture') -Ms 1200000 -FailureName $test
         $output
         Assert ($output -cmatch '(?m)^test result: ok\. 1 passed; 0 failed;') "Expected exactly one successful test for $test"
         if ($TimeZoneCase) {
