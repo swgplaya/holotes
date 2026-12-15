@@ -5,5 +5,7 @@
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SchemaVersion(pub i64);
+pub mod classification;
 pub mod identity;
 pub mod money;
+pub mod rules;

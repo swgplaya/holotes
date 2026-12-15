@@ -12,6 +12,8 @@ use std::{future::Future, path::PathBuf, pin::Pin, time::Duration};
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 pub type Pool = PgPool;
 
+pub mod baseline;
+
 #[derive(Clone, Copy)]
 pub enum DatabaseRole {
     Runtime,
@@ -88,14 +90,32 @@ pub struct PostgresReadiness {
 impl ReadinessProbe for PostgresReadiness {
     fn check(&self) -> Pin<Box<dyn Future<Output = ReadinessResult> + Send + '_>> {
         Box::pin(async {
-            tokio::time::timeout(self.timeout, check_schema(&self.pool))
-                .await
-                .unwrap_or(Err(ReadinessError::DatabaseUnavailable))
+            tokio::time::timeout(self.timeout, async {
+                let mut conn = self
+                    .pool
+                    .acquire()
+                    .await
+                    .map_err(|_| ReadinessError::DatabaseUnavailable)?;
+                check_schema(&mut conn).await
+            })
+            .await
+            .unwrap_or(Err(ReadinessError::DatabaseUnavailable))
         })
     }
 }
 
-async fn check_schema(pool: &PgPool) -> ReadinessResult {
+// This gate complements mandatory process shutdown before DDL. It does
+// not coordinate concurrent upgrades or rely on cached HTTP readiness.
+async fn worker_schema(
+    conn: &mut sqlx::PgConnection,
+) -> Result<(), holotes_application::identity::Error> {
+    check_schema(conn).await.map(|_| ()).map_err(|reason| {
+        tracing::debug!(?reason, "worker schema verification failed");
+        holotes_application::identity::Error::Unavailable
+    })
+}
+
+async fn check_schema(conn: &mut sqlx::PgConnection) -> ReadinessResult {
     let Some(version) = MIGRATOR.iter().last().map(|migration| migration.version) else {
         return Err(ReadinessError::SchemaIncompatible);
     };
@@ -109,7 +129,7 @@ async fn check_schema(pool: &PgPool) -> ReadinessResult {
         i64::try_from(MIGRATOR.iter().count() + 1)
             .map_err(|_| ReadinessError::SchemaIncompatible)?,
     )
-    .fetch_all(pool)
+    .fetch_all(conn)
     .await
     .map_err(|error| {
         if error
@@ -137,4 +157,7 @@ async fn check_schema(pool: &PgPool) -> ReadinessResult {
     Ok(Version(version))
 }
 pub mod banking;
+pub mod classification;
+pub mod clear_jobs;
 pub mod identity;
+pub mod rules;

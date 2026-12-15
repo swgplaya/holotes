@@ -18,4 +18,6 @@ pub trait ReadinessProbe: Send + Sync {
 }
 pub use holotes_domain::SchemaVersion as Version;
 pub mod banking;
+pub mod classification;
 pub mod identity;
+pub mod rules;

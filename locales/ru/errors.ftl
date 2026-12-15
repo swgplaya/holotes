@@ -22,3 +22,6 @@ errors-bank-capacity = Все слоты обработки выписок за�
 errors-bank-busy = Банковские данные сейчас изменяет другой запрос. Дождитесь его завершения и повторите действие.
 ### SPDX-License-Identifier: AGPL-3.0-only
 ### SPDX-FileCopyrightText: 2026 swgplaya
+errors-classification-conflict = Данные классификации изменились. Обновите страницу и повторите сохранение.
+errors-rule-category-unknown = Категория из файла не найдена. Создайте её и повторите проверку.
+errors-rule-category-ambiguous = Название категории из файла неоднозначно. Разрешите неоднозначность и повторите проверку.

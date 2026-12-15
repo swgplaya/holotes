@@ -21,6 +21,7 @@ This inventory covers third-party components in the Linux deployment and compone
 | ``block-buffer@0.12.1`` | MIT OR Apache-2.0 | MIT | [block-buffer 0.12.1](https://crates.io/crates/block-buffer/0.12.1) |
 | ``byteorder@1.5.0`` | Unlicense OR MIT | MIT | [byteorder 1.5.0](https://crates.io/crates/byteorder/1.5.0) |
 | ``bytes@1.12.2`` | MIT | MIT | [bytes 1.12.2](https://crates.io/crates/bytes/1.12.2) |
+| ``caseless@0.2.2`` | MIT; Unicode data: Unicode-3.0 | MIT AND Unicode-3.0 | [caseless 0.2.2](https://crates.io/crates/caseless/0.2.2) |
 | ``cc@1.12.0`` | MIT OR Apache-2.0 | MIT | [cc 1.12.0](https://crates.io/crates/cc/1.12.0) |
 | ``cfg-if@1.0.5`` | MIT OR Apache-2.0 | MIT | [cfg-if 1.0.5](https://crates.io/crates/cfg-if/1.0.5) |
 | ``chacha20@0.10.2`` | MIT OR Apache-2.0 | MIT | [chacha20 0.10.2](https://crates.io/crates/chacha20/0.10.2) |
@@ -4732,3 +4733,30 @@ DEALINGS IN THE SOFTWARE.
 ```
 
 The production and development dependency inventories are pinned by backend/Cargo.lock and frontend/package-lock.json. This notice covers the Linux backend build graph and frontend production graph. Windows-only and development-only packages are not shipped in the runtime images; their metadata remains in the lockfiles and is recorded in local docs/LICENSE_AUDIT.md.
+
+## caseless 0.2.2 — MIT
+
+Copyright (c) 2017 Simon Sapin
+
+MIT License
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+The included Unicode 16.0 case-folding data is subject to the Unicode-3.0 notice reproduced above.

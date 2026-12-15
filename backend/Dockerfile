@@ -7,6 +7,7 @@ COPY . /workspace/source
 COPY backend/Cargo.toml backend/Cargo.lock backend/rust-toolchain.toml backend/rustfmt.toml ./
 COPY backend/crates ./crates
 COPY locales/ru/cli.ftl /workspace/locales/ru/cli.ftl
+COPY locales/ru/frontend.ftl /workspace/locales/ru/frontend.ftl
 RUN cd /workspace/source \
     && tar -czf /tmp/holotes-corresponding-source.tar.gz --verbatim-files-from -T SOURCE_FILES.txt \
     && xargs -r -d '\n' sha256sum < SOURCE_FILES.txt | sha256sum | cut -d ' ' -f 1 \

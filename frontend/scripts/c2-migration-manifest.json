@@ -1,0 +1,50 @@
+[
+  {
+    "checksum": "d5244bca8335cabe9e4fcb2e5faab4c7a3c0d816085a3999febe54c665cdb7d52bf9f67d98466e39e64da4766659b862",
+    "path": "backend/crates/postgres/migrations/0001_foundation.sql"
+  },
+  {
+    "checksum": "57181b37d0c729e06de3ffcdaf7abfab669e5a6aebc642e0f44c9a04639ee392d79b5f7883004feadf0aa5ce5037f5a7",
+    "path": "backend/crates/postgres/migrations/0002_identity.sql"
+  },
+  {
+    "checksum": "f0ba7960d84156befcbf70d821962a1c7e6a722231e6d0b2216f05436e21205c1776008ddbdfe61d410240b37ca54c51",
+    "path": "backend/crates/postgres/migrations/0003_banking.sql"
+  },
+  {
+    "checksum": "9e11b2545574348081baae0445d48e40f10999a3264067c208629224832b9d570d46c99997ca7e37bf8b47cd2d4c547a",
+    "path": "backend/crates/postgres/migrations/0004_classification.sql"
+  },
+  {
+    "checksum": "327edfd0afcc509735525f5554da52886b8f956bb7090b50118704264c7381fe6a842034f48c7892eb8e62dba5cf6b09",
+    "path": "backend/crates/postgres/migrations/0005_rules.sql"
+  },
+  {
+    "checksum": "fa800f0f802a05ebfc975f4c37a0c37828b4e65305f91c11b553d4e88ac540a295e39b0551fe293a1dbd6f597994e591",
+    "path": "backend/crates/postgres/migrations/0006_rule_provenance.sql"
+  },
+  {
+    "checksum": "d44b97836c87081c49eafea350699bacc924f4a210bd3b94360b14e70fa5c6472ebd1064530e10693b7dd8b2f5ed6848",
+    "path": "backend/crates/postgres/migrations/0007_rule_config_previews.sql"
+  },
+  {
+    "checksum": "f2ff8c169fe38802ccead9b19bd497ccfcb5af74e9b361a18d8f1970b9eb44791b3a1826626c2281bf3d95487e0dba48",
+    "path": "backend/crates/postgres/migrations/0008_session_revocation_reason.sql"
+  },
+  {
+    "checksum": "ac09ce82118d626de9b1963ac800eae7068b5f9a7701398afaa2bedfc8c550881c7dde53217ecf1734554788cced9c01",
+    "path": "backend/crates/postgres/migrations/0009_background_jobs.sql"
+  },
+  {
+    "checksum": "858caeab3ca26e51aa79a8a5793a91333a9e6245c045f5c876fc09d3b2b93ca0cda04d8979b2ee16995ae40bd7322ebe",
+    "path": "backend/crates/postgres/migrations/0010_bank_clear_jobs.sql"
+  },
+  {
+    "checksum": "12ee120eeff06d6941b6c30a07084545311c575a43055ff3c0fd458d488aaf4a2af574d2553bdd370961f07a166c4e33",
+    "path": "backend/crates/postgres/migrations/0011_clear_revision_bounds.sql"
+  },
+  {
+    "checksum": "86392352f502094a2d290ba75ad89ca9dec07b3df3279d7f33dddf475a1d85c4560b5f84fd3b2e9415603643e3c3fde2",
+    "path": "backend/crates/postgres/migrations/0012_time_zone_names.sql"
+  }
+]

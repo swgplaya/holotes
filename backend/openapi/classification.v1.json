@@ -1,0 +1,92 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Holotes Classification API",
+    "version": "1.0.0",
+    "description": "Administrator and Editor only. Mutations require the session, CSRF token and approved Origin."
+  },
+  "servers": [{ "url": "/api/v1" }],
+  "paths": {
+    "/categories": {
+      "get": {
+        "operationId": "listClassificationCategories",
+        "security": [{ "session": [] }],
+        "responses": {
+          "200": { "description": "Categories with report kind, stable built-in code or custom name." },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" }
+        }
+      },
+      "post": {
+        "operationId": "createCustomCategory",
+        "description": "Creates a user-named category, atomically audited. Repeating the same key returns the original result.",
+        "security": [{ "session": [], "csrf": [] }],
+        "parameters": [{ "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "format": "uuid" } }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": {
+          "type": "object", "required": ["report_kind", "name"],
+          "properties": { "report_kind": { "enum": ["pnl", "cash_flow"] }, "name": { "type": "string", "minLength": 1, "maxLength": 200 } }
+        } } } },
+        "responses": { "201": { "description": "Created category." }, "400": { "$ref": "#/components/responses/Error" }, "403": { "$ref": "#/components/responses/Error" }, "409": { "$ref": "#/components/responses/Error" } }
+      }
+    },
+    "/classifications": {
+      "get": {
+        "operationId": "classificationQueue",
+        "security": [{ "session": [] }],
+        "parameters": [
+          { "name": "page", "in": "query", "schema": { "type": "integer", "minimum": 1, "default": 1 } },
+          { "name": "size", "in": "query", "schema": { "type": "integer", "enum": [25, 50, 100, 250], "default": 50 } },
+          { "name": "pending_only", "in": "query", "schema": { "type": "boolean", "default": true } },
+          { "name": "start", "in": "query", "description": "Inclusive business date", "schema": { "type": "string", "format": "date" } },
+          { "name": "end", "in": "query", "description": "Inclusive business date", "schema": { "type": "string", "format": "date" } },
+          { "name": "direction", "in": "query", "schema": { "type": "string", "enum": ["income", "expense"] } }
+        ],
+        "responses": {
+          "200": { "description": "Metrics describe pending operations within date and direction filters regardless of pending_only. Both date bounds are inclusive. Page is ordered by date and ID descending. Monetary values are strings in RUB minor units. Rule-sourced decisions include applied_rule_id as a string and applied_rule_version; historical applications remain recorded after rule or transaction deletion." },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/classifications/{id}": {
+      "put": {
+        "operationId": "saveManualClassification",
+        "security": [{ "session": [], "csrf": [] }],
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 1 } },
+          { "name": "Idempotency-Key", "in": "header", "required": true, "schema": { "type": "string", "format": "uuid" } }
+        ],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ManualClassification" } } } },
+        "responses": {
+          "200": { "description": "Saved transaction ID and new version." },
+          "400": { "$ref": "#/components/responses/Error" },
+          "401": { "$ref": "#/components/responses/Error" },
+          "403": { "$ref": "#/components/responses/Error" },
+          "404": { "$ref": "#/components/responses/Error" },
+          "409": { "description": "Stale version, code classification_conflict." }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "session": { "type": "apiKey", "in": "cookie", "name": "__Host-holotes_session" },
+      "csrf": { "type": "apiKey", "in": "header", "name": "X-CSRF-Token" }
+    },
+    "responses": { "Error": { "description": "Stable error code in JSON." } },
+    "schemas": {
+      "ManualClassification": {
+        "type": "object",
+        "required": ["version", "pnl_include", "pnl_category_id", "cf_include", "cf_category_id", "comment"],
+        "properties": {
+          "version": { "type": "integer", "minimum": 0, "description": "Zero for an operation without a saved decision." },
+          "pnl_include": { "type": ["boolean", "null"] },
+          "pnl_category_id": { "type": ["integer", "null"] },
+          "cf_include": { "type": ["boolean", "null"] },
+          "cf_category_id": { "type": ["integer", "null"] },
+          "comment": { "type": "string", "maxLength": 4000 }
+        }
+      }
+    }
+  }
+}

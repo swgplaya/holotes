@@ -4,7 +4,7 @@
 use super::{Api, Code, Context, Identity, Reply};
 use axum::{
     Json, Router,
-    body::to_bytes,
+    body::{Body, to_bytes},
     extract::{
         Path, Query, Request, State,
         rejection::{PathRejection, QueryRejection},
@@ -18,21 +18,49 @@ use holotes_application::{
     identity::{Error, Permission},
 };
 use holotes_postgres::banking::{Page, Removal};
+use http_body_util::BodyExt;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::Deserialize;
-use std::time::{Duration, Instant};
+#[cfg(any(test, not(feature = "baseline-x100")))]
+use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::OwnedSemaphorePermit;
-use tracing::Span;
+use tracing::{Instrument, Span};
 use uuid::Uuid;
 
+#[cfg(not(feature = "baseline-x100"))]
+const IMPORT_REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[cfg(not(feature = "baseline-x100"))]
+async fn import_statement_window(
+    request: Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let deadline = tokio::time::Instant::now() + IMPORT_REQUEST_TIMEOUT;
+    let window = holotes_postgres::baseline::Window {
+        original: deadline,
+        deadline,
+        validated: Default::default(),
+    };
+    holotes_postgres::baseline::REQUEST
+        .scope(window, next.run(request))
+        .await
+}
+
 pub(super) fn write_routes() -> Router<Identity> {
-    Router::new()
+    let routes = Router::new()
         .route("/imports/previews", post(preview))
-        .route("/imports/previews/{id}/confirm", post(confirm))
-        .layer(tower_http::timeout::TimeoutLayer::with_status_code(
-            StatusCode::GATEWAY_TIMEOUT,
-            Duration::from_secs(90),
-        ))
+        .route("/imports/previews/{id}/confirm", post(confirm));
+    #[cfg(feature = "baseline-x100")]
+    let routes = routes.layer(axum::middleware::from_fn(crate::baseline::bank));
+    #[cfg(not(feature = "baseline-x100"))]
+    let routes = routes.layer(tower_http::timeout::TimeoutLayer::with_status_code(
+        StatusCode::GATEWAY_TIMEOUT,
+        IMPORT_REQUEST_TIMEOUT,
+    ));
+    #[cfg(not(feature = "baseline-x100"))]
+    let routes = routes.layer(axum::middleware::from_fn(import_statement_window));
+    routes
 }
 
 pub(super) fn read_and_delete_routes() -> Router<Identity> {
@@ -47,6 +75,8 @@ pub(super) fn read_and_delete_routes() -> Router<Identity> {
             axum::routing::delete(delete_unlinked),
         )
         .route("/transactions/all", axum::routing::delete(clear_bank))
+        .route("/transactions/clear-scope", get(clear_scope))
+        .route("/transactions/clear-jobs/{id}", get(clear_job_status))
 }
 
 fn import_slot(state: &Identity) -> Result<OwnedSemaphorePermit, Api> {
@@ -123,7 +153,10 @@ mod tests {
     }
 }
 
-fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a str, Api> {
+pub(super) fn single_header<'a>(
+    headers: &'a HeaderMap,
+    name: &'static str,
+) -> Result<&'a str, Api> {
     let mut values = headers.get_all(name).iter();
     let value = values
         .next()
@@ -135,7 +168,7 @@ fn single_header<'a>(headers: &'a HeaderMap, name: &'static str) -> Result<&'a s
     Ok(value)
 }
 
-fn key(headers: &HeaderMap) -> Result<Uuid, Api> {
+pub(super) fn key(headers: &HeaderMap) -> Result<Uuid, Api> {
     Uuid::parse_str(single_header(headers, "idempotency-key")?).map_err(|_| Api(Error::Invalid))
 }
 
@@ -145,6 +178,28 @@ async fn empty_command(request: Request) -> Result<Uuid, Api> {
         .await
         .map_err(|_| Api(Error::Invalid))?;
     Ok(id)
+}
+
+// Let the proxy finish writing a rejected upload before sending 413 when possible.
+// Stay inside the handler so cancellation and the route timeout also stop the drain.
+async fn discard_rejected_upload(mut body: Body) {
+    let mut remaining = MAX_FILE_BYTES + 1;
+    loop {
+        // Bound each poll batch even for a stream of immediately ready empty frames.
+        for _ in 0..64 {
+            let Some(Ok(frame)) = body.frame().await else {
+                return;
+            };
+            if let Some(data) = frame.data_ref() {
+                // Frames are indivisible. Never request another after reaching the cap.
+                remaining = remaining.saturating_sub(data.len());
+                if remaining == 0 {
+                    return;
+                }
+            }
+        }
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn preview(State(state): State<Identity>, context: Context, request: Request) -> Reply {
@@ -175,22 +230,21 @@ async fn preview(State(state): State<Identity>, context: Context, request: Reque
         return Err(Api(Error::Invalid));
     }
     let slot = import_slot(&state)?;
-    if request
+    let oversized = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<usize>().ok())
-        .is_some_and(|size| size > MAX_FILE_BYTES)
-    {
-        return Ok((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            Json(Code {
-                code: "file_too_large",
-            }),
-        )
-            .into_response());
-    }
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_FILE_BYTES).await else {
+        .and_then(|value| value.parse::<u64>().ok())
+        .is_some_and(|size| size > MAX_FILE_BYTES as u64);
+    let body = request.into_body();
+    let bytes = if oversized {
+        discard_rejected_upload(body).await;
+        None
+    } else {
+        // Missing or smaller Content-Length never exempts the stream from the limit.
+        to_bytes(body, MAX_FILE_BYTES).await.ok()
+    };
+    let Some(bytes) = bytes else {
         return Ok((
             StatusCode::PAYLOAD_TOO_LARGE,
             Json(Code {
@@ -217,20 +271,44 @@ async fn confirm(
     let key = empty_command(request).await?;
     let access = context.access(&state)?;
     let slot = import_slot(&state)?;
-    let Some(source) = state.store.preview_source(&access, id, key).await? else {
-        return Ok(Json(state.store.confirm_import(&access, id, key, None).await?).into_response());
+    let (prepared, slot) = match state.store.preview_source(&access, id, key).await? {
+        Some(source) => {
+            let (_, parsed, slot) = prepare(source.content.into(), slot).await?;
+            if parsed.result_sha != source.result_sha {
+                return Err(Api(Error::Conflict));
+            }
+            (Some(parsed), slot)
+        }
+        None => (None, slot),
     };
-    let (_, parsed, _slot) = prepare(source.content.into(), slot).await?;
-    if parsed.result_sha != source.result_sha {
-        return Err(Api(Error::Conflict));
-    }
-    Ok(Json(
+
+    // Both paths retain admission. At most one other admitted request can wait
+    // here, without a connection. Dropping this future cancels the FIFO wait.
+    let queued = Instant::now();
+    let writer = state.import_writer.clone().lock_owned().await;
+    tracing::info!(
+        queue_wait_ms = queued.elapsed().as_millis() as u64,
+        "bank import admitted to write"
+    );
+
+    // The request owns the cancellation signal. The transaction owns both
+    // permits through rollback or an already-started commit, even on HTTP timeout.
+    let (cancelled, request_alive) = tokio::sync::oneshot::channel();
+    let operation = async move {
+        let _permits = (slot, writer);
+        let access = context.access(&state)?;
         state
             .store
-            .confirm_import(&access, id, key, Some(&parsed))
-            .await?,
-    )
-    .into_response())
+            .confirm_import(&access, id, key, prepared.as_ref(), cancelled)
+            .await
+            .map_err(Api)
+    };
+    let operation = holotes_postgres::baseline::REQUEST
+        .with(|window| holotes_postgres::baseline::REQUEST.scope(window.clone(), operation));
+    let write = tokio::spawn(operation.in_current_span());
+    let result = write.await.map_err(|_| Api(Error::Unavailable))??;
+    drop(request_alive);
+    Ok(Json(result).into_response())
 }
 
 #[derive(Deserialize)]
@@ -362,7 +440,72 @@ async fn delete_unlinked(
 }
 
 async fn clear_bank(State(state): State<Identity>, context: Context, request: Request) -> Reply {
-    remove(&state, &context, request, Removal::All).await
+    let expected = super::expected_session(request.headers())?;
+    let key = key(request.headers())?;
+    let bytes = to_bytes(request.into_body(), 1024)
+        .await
+        .map_err(|_| Api(Error::Invalid))?;
+    let input = if bytes.is_empty() {
+        None
+    } else {
+        Some(
+            serde_json::from_slice::<holotes_application::banking::ClearBankParametersV1>(&bytes)
+                .map_err(|_| Api(Error::Invalid))?,
+        )
+    };
+    match state
+        .store
+        .enqueue_clear_bank(
+            &context.access(&state)?,
+            expected,
+            key,
+            input.as_ref().map(|v| v.import_revision.as_str()),
+        )
+        .await?
+    {
+        holotes_postgres::clear_jobs::ClearAdmission::Receipt(value) => {
+            Ok(Json(value).into_response())
+        }
+        holotes_postgres::clear_jobs::ClearAdmission::Job(id) => {
+            let location = format!("/api/v1/transactions/clear-jobs/{id}");
+            Ok((
+                StatusCode::ACCEPTED,
+                [(header::LOCATION, location)],
+                Json(serde_json::json!({"id":id})),
+            )
+                .into_response())
+        }
+    }
+}
+
+async fn clear_scope(State(state): State<Identity>, context: Context, headers: HeaderMap) -> Reply {
+    Ok(Json(
+        state
+            .store
+            .clear_scope(&context.access(&state)?, super::expected_session(&headers)?)
+            .await?,
+    )
+    .into_response())
+}
+
+async fn clear_job_status(
+    State(state): State<Identity>,
+    context: Context,
+    id: Result<Path<Uuid>, PathRejection>,
+    headers: HeaderMap,
+) -> Reply {
+    let Path(id) = id.map_err(|_| Api(Error::Invalid))?;
+    Ok(Json(
+        state
+            .store
+            .clear_job_status(
+                &context.access(&state)?,
+                super::expected_session(&headers)?,
+                id,
+            )
+            .await?,
+    )
+    .into_response())
 }
 
 async fn remove(state: &Identity, context: &Context, request: Request, command: Removal) -> Reply {

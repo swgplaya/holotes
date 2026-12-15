@@ -32,6 +32,7 @@ export interface Session {
 }
 
 export interface Account extends User {
+  current_session_id: string;
   company_name: string;
   permissions: Permission[];
 }
@@ -47,6 +48,7 @@ export interface AuditPage {
     occurred_at: number;
     request_id: string | null;
     bank_batch_id: string | null;
+    bank_transaction_id: string | null;
   }[];
   next_before: number | null;
 }
@@ -85,14 +87,19 @@ export function read<T>(path: string, signal?: AbortSignal) {
 }
 
 export async function write<T>(
-  method: "POST" | "PATCH" | "DELETE",
+  method: "POST" | "PUT" | "PATCH" | "DELETE",
   path: string,
   body?: object,
   idempotencyKey?: string,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const { csrf_token } = await read<{ csrf_token: string }>("/auth/csrf");
+  const { csrf_token } = await read<{ csrf_token: string }>(
+    "/auth/csrf",
+    signal,
+  );
   return request<T>(path, {
     method,
+    signal,
     headers: {
       "x-csrf-token": csrf_token,
       ...(idempotencyKey ? { "idempotency-key": idempotencyKey } : {}),
@@ -110,6 +117,18 @@ export async function upload<T>(file: File): Promise<T> {
       "x-csrf-token": csrf_token,
       "content-type": "application/octet-stream",
       "x-filename": encodeURIComponent(file.name),
+    },
+    body: file,
+  });
+}
+
+export async function uploadRuleConfig<T>(file: File): Promise<T> {
+  const { csrf_token } = await read<{ csrf_token: string }>("/auth/csrf");
+  return request<T>("/rules/config/previews", {
+    method: "POST",
+    headers: {
+      "x-csrf-token": csrf_token,
+      "content-type": "application/octet-stream",
     },
     body: file,
   });

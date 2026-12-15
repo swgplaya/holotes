@@ -63,6 +63,7 @@ desktop.ini
 target/
 node_modules/
 .test-data/
+.playwright-cli/
 playwright-report/
 test-results/
 /frontend/src/messages.generated.ts

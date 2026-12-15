@@ -3,18 +3,264 @@
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { expect, test } from "@playwright/test";
+import { expect, test } from "./scenario";
 import type { Page } from "@playwright/test";
 
 const password = process.env.HOLOTES_E2E_PASSWORD;
 if (!password) throw new Error("Missing ephemeral fixture password");
 const fixturePassword: string = password;
 
-async function login(page: Page, name = "e2e-admin", secret = fixturePassword) {
+async function login(
+  page: Page,
+  name = "e2e-admin",
+  secret = fixturePassword,
+  expectedStatus = 200,
+) {
   await page.getByLabel("Логин", { exact: true }).fill(name);
   await page.getByLabel("Пароль", { exact: true }).fill(secret);
+  const response = page.waitForResponse(
+    (item) =>
+      new URL(item.url()).pathname === "/api/v1/auth/login" &&
+      item.request().method() === "POST",
+  );
   await page.getByRole("button", { name: "Войти", exact: true }).click();
+  expect((await response).status()).toBe(expectedStatus);
 }
+
+async function cleanupSession(page: Page) {
+  const profile = await page.request.get("/api/v1/profile");
+  if (profile.status() === 401) return;
+  expect(profile.status()).toBe(200);
+  const csrf = await page.request.get("/api/v1/auth/csrf");
+  expect(csrf.status()).toBe(200);
+  const proof = await csrf.json();
+  const logout = await page.request.post("/api/v1/auth/logout", {
+    headers: {
+      origin: new URL(page.url()).origin,
+      "x-csrf-token": proof.csrf_token,
+    },
+  });
+  expect(logout.status()).toBe(204);
+}
+
+for (const valid of [true, false]) {
+  test(`focus during ${valid ? "successful" : "failed"} login @case-identity-focus-${valid ? "success" : "failure"} @phase-functional`, async ({
+    page,
+  }) => {
+    await page.goto("/operations");
+    let release!: () => void;
+    let reached!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const waiting = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    await page.route(
+      "**/api/v1/auth/login",
+      async (route) => {
+        const response = await route.fetch();
+        reached();
+        await gate;
+        await route.fulfill({ response });
+      },
+      { times: 1 },
+    );
+    await page.getByLabel("Логин", { exact: true }).fill("e2e-admin");
+    await page
+      .getByLabel("Пароль", { exact: true })
+      .fill(valid ? fixturePassword : "invalid-e2e-password");
+    const response = page.waitForResponse(
+      (item) =>
+        new URL(item.url()).pathname === "/api/v1/auth/login" &&
+        item.request().method() === "POST",
+    );
+    await page.getByRole("button", { name: "Войти", exact: true }).click();
+    await waiting;
+    await page.evaluate(() => {
+      window.dispatchEvent(new Event("focus"));
+      window.dispatchEvent(new Event("focus"));
+    });
+    release();
+    expect((await response).status()).toBe(valid ? 200 : 401);
+    if (valid) {
+      await expect(page.getByRole("navigation")).toBeVisible();
+      expect((await page.request.get("/api/v1/profile")).status()).toBe(200);
+      await expect(page).toHaveURL(/\/operations$/);
+    } else {
+      await expect(page.getByLabel("Логин", { exact: true })).toBeVisible();
+      expect((await page.request.get("/api/v1/profile")).status()).toBe(401);
+    }
+  });
+}
+
+test("focus waits for the profile after a successful login @case-identity-profile-focus @phase-functional", async ({
+  page,
+}) => {
+  await page.goto("/operations");
+  await expect(page.getByLabel("Логин", { exact: true })).toBeVisible();
+  let release!: () => void;
+  let reached!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const waiting = new Promise<void>((resolve) => {
+    reached = resolve;
+  });
+  let profileRequests = 0;
+  await page.route("**/api/v1/profile", async (route) => {
+    profileRequests += 1;
+    if (profileRequests !== 1) return route.continue();
+    const response = await route.fetch();
+    reached();
+    await gate;
+    await route.fulfill({ response });
+  });
+  await page.getByLabel("Логин", { exact: true }).fill("e2e-admin");
+  await page.getByLabel("Пароль", { exact: true }).fill(fixturePassword);
+  const loginResponse = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === "/api/v1/auth/login" &&
+      response.request().method() === "POST",
+  );
+  await page.getByRole("button", { name: "Войти", exact: true }).click();
+  expect((await loginResponse).status()).toBe(200);
+  await waiting;
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("focus"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  expect(profileRequests).toBe(1);
+  release();
+  await expect(page.getByRole("navigation")).toBeVisible();
+  await expect.poll(() => profileRequests).toBe(2);
+  const profile = await page.request.get("/api/v1/profile");
+  expect(profile.status()).toBe(200);
+  expect((await profile.json()).current_session_id).toBeTruthy();
+  await expect(page).toHaveURL(/\/operations$/);
+});
+
+test("another tab replaces the session while an old login profile is delayed @case-identity-replaced-session @phase-functional", async ({
+  page,
+  context,
+}) => {
+  let failed = false;
+  try {
+    await page.goto("/operations");
+    await expect(page.getByLabel("Логин", { exact: true })).toBeVisible();
+    await page.evaluate(() => {
+      const state = {
+        armed: true,
+        reached: false,
+        released: false,
+        oldSession: "",
+        release: () => {},
+      };
+      Object.assign(window, { __loginRace: state });
+      const original = window.fetch.bind(window);
+      window.fetch = async (input, init) => {
+        if (
+          state.armed &&
+          typeof input === "string" &&
+          input.endsWith("/api/v1/profile")
+        ) {
+          state.armed = false;
+          // Simulate a response that has already arrived even if the caller aborts.
+          const response = await original(input, {
+            ...init,
+            signal: undefined,
+          });
+          const profile = await response.clone().json();
+          state.oldSession = profile.current_session_id;
+          state.reached = true;
+          await new Promise<void>((resolve) => {
+            state.release = resolve;
+          });
+          state.released = true;
+          return response;
+        }
+        return original(input, init);
+      };
+    });
+    const firstLogin = page.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/v1/auth/login" &&
+        response.request().method() === "POST",
+    );
+    await page.getByLabel("Логин", { exact: true }).fill("identity-race-old");
+    await page.getByLabel("Пароль", { exact: true }).fill(fixturePassword);
+    await page.getByRole("button", { name: "Войти", exact: true }).click();
+    expect((await firstLogin).status()).toBe(200);
+    const raceState = () =>
+      page.evaluate(
+        () =>
+          (
+            window as unknown as {
+              __loginRace: {
+                reached: boolean;
+                released: boolean;
+                oldSession: string;
+              };
+            }
+          ).__loginRace,
+      );
+    await expect.poll(async () => (await raceState()).reached).toBe(true);
+    const previousSession = (await raceState()).oldSession;
+    expect(previousSession).toBeTruthy();
+    const other = await context.newPage();
+    await other.goto("/operations");
+    await expect(other.getByRole("navigation")).toBeVisible();
+    const loggedOut = other.waitForResponse(
+      (response) =>
+        new URL(response.url()).pathname === "/api/v1/auth/logout" &&
+        response.request().method() === "POST",
+    );
+    await other.getByRole("button", { name: "Выйти", exact: true }).click();
+    expect((await loggedOut).status()).toBe(204);
+    await expect(page.getByLabel("Логин", { exact: true })).toBeVisible();
+    await login(other, "identity-race-new");
+    await expect(other.getByRole("navigation")).toBeVisible();
+    await expect(page.getByRole("navigation")).toBeVisible();
+    await expect(page.locator(".account")).toHaveText(
+      /^identity-race-new\s*Администратор$/,
+    );
+    const current = await page.request.get("/api/v1/profile");
+    expect(current.status()).toBe(200);
+    const currentProfile = await current.json();
+    expect(currentProfile.login).toBe("identity-race-new");
+    const currentSession = currentProfile.current_session_id;
+    expect(currentSession).toBeTruthy();
+    expect(currentSession).not.toBe(previousSession);
+    await page.evaluate(() =>
+      (
+        window as unknown as { __loginRace: { release: () => void } }
+      ).__loginRace.release(),
+    );
+    await expect.poll(async () => (await raceState()).released).toBe(true);
+    await page.evaluate(() => new Promise((resolve) => setTimeout(resolve, 0)));
+    await expect(page.getByRole("navigation")).toBeVisible();
+    await expect(page.locator(".account")).toHaveText(
+      /^identity-race-new\s*Администратор$/,
+    );
+    await expect(page).toHaveURL(/\/operations$/);
+    const after = await page.request.get("/api/v1/profile");
+    expect(after.status()).toBe(200);
+    const afterProfile = await after.json();
+    expect(afterProfile.login).toBe("identity-race-new");
+    expect(afterProfile.current_session_id).toBe(currentSession);
+    await other.close();
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    try {
+      await cleanupSession(page);
+    } catch (error) {
+      if (!failed) throw error;
+      console.error("Session cleanup failed", error);
+    }
+  }
+});
 
 async function expectSourceOffer(page: Page, baseURL: string) {
   for (const [metadataPath, label] of [
@@ -160,7 +406,7 @@ async function expectCenteredLogin(page: Page) {
   expect(card.y + card.height).toBeLessThanOrEqual(footerBounds.y);
 }
 
-test("visual review of themes, fonts, roles and route permissions", async ({
+test("visual review of themes, fonts, roles and route permissions @case-identity-visual @phase-functional", async ({
   page,
   browser,
   baseURL,
@@ -342,15 +588,73 @@ test("visual review of themes, fonts, roles and route permissions", async ({
   }
 
   await page.goto("/audit");
-  await expect(
-    page.getByRole("cell", { name: "e2e-admin", exact: true }).first(),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("cell", { name: "Система", exact: true }).first(),
-  ).toBeVisible();
-  await expect(
-    page.getByRole("cell", { name: "visual-viewer", exact: true }).first(),
-  ).toBeVisible();
+  const auditDiagnostics: {
+    status: number;
+    count?: number;
+    system?: number;
+    viewer?: number;
+    hasNext?: boolean;
+  }[] = [];
+  try {
+    let before: number | null = null;
+    for (let index = 0; index < 20; index++) {
+      const response = await page.request.get(
+        `/api/v1/audit?limit=30${before === null ? "" : `&before=${before}`}`,
+      );
+      if (!response.ok()) {
+        auditDiagnostics.push({ status: response.status() });
+        break;
+      }
+      const result = (await response.json()) as {
+        events: { actor_id: string | null; actor_login: string | null }[];
+        next_before: number | null;
+      };
+      auditDiagnostics.push({
+        status: response.status(),
+        count: result.events.length,
+        system: result.events.filter((event) => event.actor_id === null).length,
+        viewer: result.events.filter(
+          (event) => event.actor_login === "visual-viewer",
+        ).length,
+        hasNext: result.next_before !== null,
+      });
+      before = result.next_before;
+      if (before === null) break;
+    }
+  } catch {
+    auditDiagnostics.push({ status: 0 });
+  }
+  await test.info().attach("audit-page-counts", {
+    body: JSON.stringify(auditDiagnostics),
+    contentType: "application/json",
+  });
+  const missingActors = new Set(["e2e-admin", "Система", "visual-viewer"]);
+  const next = page.getByRole("button", { name: "Далее", exact: true });
+  await expect(page.getByRole("table")).toBeVisible();
+  for (;;) {
+    for (const actor of missingActors) {
+      if (
+        await page
+          .getByRole("cell", { name: actor, exact: true })
+          .first()
+          .isVisible()
+      )
+        missingActors.delete(actor);
+    }
+    if (missingActors.size === 0 || !(await next.isEnabled())) break;
+    const previousRows = await page.getByRole("table").innerText();
+    const response = page.waitForResponse(
+      (item) =>
+        new URL(item.url()).pathname === "/api/v1/audit" &&
+        item.request().method() === "GET",
+    );
+    await next.click();
+    expect((await response).status()).toBe(200);
+    await expect
+      .poll(() => page.getByRole("table").innerText())
+      .not.toBe(previousRows);
+  }
+  expect([...missingActors]).toEqual([]);
   await capture(page, "04-audit-dark-1366x768");
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/operations");
@@ -382,8 +686,19 @@ test("visual review of themes, fonts, roles and route permissions", async ({
   ).toBeVisible();
 });
 
-test("setup is informational with no web bootstrap", async ({ page }) => {
-  await page.goto("/users");
+test("setup is informational with no web bootstrap @case-setup @phase-setup", async ({
+  page,
+}) => {
+  const [authStatus] = await Promise.all([
+    page.waitForResponse(
+      (item) =>
+        new URL(item.url()).pathname === "/api/v1/auth/status" &&
+        item.request().method() === "GET",
+    ),
+    page.goto("/users"),
+  ]);
+  expect(authStatus.status()).toBe(200);
+  expect(await authStatus.json()).toMatchObject({ initialized: false });
   await expect(
     page.getByRole("heading", { name: "Требуется настройка" }),
   ).toBeVisible();
@@ -414,78 +729,178 @@ test("setup is informational with no web bootstrap", async ({ page }) => {
   );
 });
 
-test("Russian shell, reload, two devices, secure cookie and logout", async ({
+test("prepare isolated authentication account @case-auth-prep @phase-auth-prep", async ({
+  page,
+  baseURL,
+}) => {
+  await page.goto("/");
+  await login(page);
+  await expect(page.getByRole("navigation")).toBeVisible();
+  const proof = await (await page.request.get("/api/v1/auth/csrf")).json();
+  for (const name of [
+    "identity-sessions",
+    "identity-race-old",
+    "identity-race-new",
+    "clear-late-poll",
+  ]) {
+    const created = await page.request.post("/api/v1/users", {
+      headers: { origin: baseURL!, "x-csrf-token": proof.csrf_token },
+      data: { login: name, role: "administrator", password: fixturePassword },
+    });
+    expect(created.status()).toBe(201);
+  }
+  await page.getByRole("button", { name: "Выйти", exact: true }).click();
+});
+
+test("Russian shell, reload, two devices, secure cookie and logout @case-identity-two-devices @phase-functional", async ({
   page,
   browser,
   baseURL,
 }) => {
-  await page.goto("/operations");
-  await login(page, "e2e-admin", "invalid-e2e-password");
-  await expect(page.getByRole("alert")).toContainText(
-    "Неверный логин или пароль",
-  );
-  await login(page);
-  await expect(
-    page.getByRole("heading", { name: "Поступления за период" }),
-  ).toBeVisible();
-  const navigation = page.getByRole("navigation");
-  for (const section of [
-    "Операции",
-    "Классификация",
-    "Правила",
-    "P&L",
-    "ДДС",
-    "Юнит-экономика",
-    "Платёжный календарь",
-    "Импорт",
-    "Настройки",
-  ]) {
-    await expect(
-      navigation.getByRole("link", { name: section, exact: true }),
-    ).toBeVisible();
-  }
-  const cookie = (await page.context().cookies()).find(
-    (item) => item.name === "__Host-holotes_session",
-  );
-  expect(cookie).toMatchObject({
-    httpOnly: true,
-    secure: true,
-    sameSite: "Lax",
-    path: "/",
-    domain: "localhost",
-  });
-  expect(await page.evaluate(() => document.cookie)).not.toContain(
-    "holotes_session",
-  );
-  await page.reload();
-  await expect(page.getByRole("heading", { name: "Операции" })).toBeVisible();
-  const second = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+  let failed = false;
+  let second: Awaited<ReturnType<typeof browser.newContext>> | undefined;
   try {
-    const secondPage = await second.newPage();
-    await secondPage.goto("/");
-    await login(secondPage);
+    await page.goto("/operations");
+    await login(page, "identity-sessions", "invalid-e2e-password", 401);
+    await expect(page.getByRole("alert")).toContainText(
+      "Неверный логин или пароль",
+    );
+    await login(page, "identity-sessions");
     await expect(
-      secondPage.getByRole("heading", { name: "Операции" }),
+      page.getByRole("heading", { name: "Поступления за период" }),
     ).toBeVisible();
-    await navigation.getByRole("link", { name: "Настройки" }).click();
-    await expect(page.getByText("2 активных сеанса")).toBeVisible();
-    await page.getByRole("button", { name: "Отозвать" }).click();
-    await expect(page.getByText("1 активный сеанс")).toBeVisible();
-    await secondPage.reload();
+    const navigation = page.getByRole("navigation");
+    for (const section of [
+      "Операции",
+      "Классификация",
+      "Правила",
+      "P&L",
+      "ДДС",
+      "Юнит-экономика",
+      "Платёжный календарь",
+      "Импорт",
+      "Настройки",
+    ]) {
+      await expect(
+        navigation.getByRole("link", { name: section, exact: true }),
+      ).toBeVisible();
+    }
+    const cookie = (await page.context().cookies()).find(
+      (item) => item.name === "__Host-holotes_session",
+    );
+    expect(cookie).toMatchObject({
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+      path: "/",
+      domain: "localhost",
+    });
+    expect(await page.evaluate(() => document.cookie)).not.toContain(
+      "holotes_session",
+    );
+    await page.reload();
+    await expect(page.getByRole("heading", { name: "Операции" })).toBeVisible();
+    second = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+    const secondPageForCleanup = await second.newPage();
+    let secondFailed = false;
+    try {
+      const secondPage = secondPageForCleanup;
+      await secondPage.goto("/");
+      await login(secondPage, "identity-sessions");
+      await expect(
+        secondPage.getByRole("heading", { name: "Операции" }),
+      ).toBeVisible();
+      const sessionsResponse = page.waitForResponse(
+        (response) =>
+          new URL(response.url()).pathname === "/api/v1/sessions" &&
+          response.request().method() === "GET",
+      );
+      await navigation.getByRole("link", { name: "Настройки" }).click();
+      const sessions = await sessionsResponse;
+      expect(sessions.status()).toBe(200);
+      const entries = (await sessions.json()) as {
+        id: string;
+        current: boolean;
+      }[];
+      const firstProfile = await page.request.get("/api/v1/profile");
+      const secondProfile = await secondPage.request.get("/api/v1/profile");
+      expect(firstProfile.status()).toBe(200);
+      expect(secondProfile.status()).toBe(200);
+      const firstUser = await firstProfile.json();
+      const secondUser = await secondProfile.json();
+      expect(firstUser.login).toBe("identity-sessions");
+      expect(secondUser.id).toBe(firstUser.id);
+      expect(secondUser.login).toBe(firstUser.login);
+      expect(firstUser.current_session_id).not.toBe(
+        secondUser.current_session_id,
+      );
+      expect(entries).toHaveLength(2);
+      expect(entries.find((entry) => entry.current)?.id).toBe(
+        firstUser.current_session_id,
+      );
+      expect(entries.find((entry) => !entry.current)?.id).toBe(
+        secondUser.current_session_id,
+      );
+      const sessionCount = entries.length;
+      await test.info().attach("active-session-count", {
+        body: JSON.stringify({
+          status: sessions.status(),
+          count: sessionCount,
+        }),
+        contentType: "application/json",
+      });
+      await expect(page.getByText("2 активных сеанса")).toBeVisible();
+      await page.getByRole("button", { name: "Отозвать" }).click();
+      await expect(page.getByText("1 активный сеанс")).toBeVisible();
+      const remaining = await page.request.get("/api/v1/sessions");
+      expect(remaining.status()).toBe(200);
+      const remainingEntries = await remaining.json();
+      expect(remainingEntries).toHaveLength(1);
+      expect(remainingEntries[0]).toMatchObject({
+        id: firstUser.current_session_id,
+        current: true,
+      });
+      await secondPage.reload();
+      await expect(
+        secondPage.getByRole("heading", { name: "Вход", exact: true }),
+      ).toBeVisible();
+    } catch (error) {
+      secondFailed = true;
+      throw error;
+    } finally {
+      try {
+        await cleanupSession(secondPageForCleanup);
+      } catch (error) {
+        if (!secondFailed) throw error;
+        console.error("Session cleanup failed", error);
+      } finally {
+        try {
+          await second.close();
+        } catch (error) {
+          if (!secondFailed) throw error;
+          console.error("Context cleanup failed", error);
+        }
+      }
+    }
+    await page.getByRole("button", { name: "Выйти", exact: true }).click();
     await expect(
-      secondPage.getByRole("heading", { name: "Вход", exact: true }),
+      page.getByRole("heading", { name: "Вход", exact: true }),
     ).toBeVisible();
+    expect((await page.request.get("/api/v1/profile")).status()).toBe(401);
+  } catch (error) {
+    failed = true;
+    throw error;
   } finally {
-    await second.close();
+    try {
+      await cleanupSession(page);
+    } catch (error) {
+      if (!failed) throw error;
+      console.error("Session cleanup failed", error);
+    }
   }
-  await page.getByRole("button", { name: "Выйти", exact: true }).click();
-  await expect(
-    page.getByRole("heading", { name: "Вход", exact: true }),
-  ).toBeVisible();
-  expect((await page.request.get("/api/v1/profile")).status()).toBe(401);
 });
 
-test("administration, role denial, missing locale fallback and password change", async ({
+test("administration, role denial, missing locale fallback and password change @case-identity-admin @phase-functional", async ({
   page,
   browser,
   baseURL,
@@ -599,7 +1014,7 @@ test("administration, role denial, missing locale fallback and password change",
   }
 });
 
-test("mobile navigation, two themes and backend timeout state", async ({
+test("mobile navigation, two themes and backend timeout state @case-identity-mobile @phase-functional", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 390, height: 844 });

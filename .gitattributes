@@ -3,6 +3,9 @@
 # Keep the byte-exact bank fixture identical on Windows and Linux.
 demo_data/tbank_demo_statement.csv text eol=crlf
 
+# SQLx and the migration manifest hash the exact SQL bytes.
+backend/crates/postgres/migrations/*.sql text eol=lf
+
 *.py     text eol=lf
 *.md     text eol=lf
 *.yml    text eol=lf
@@ -29,4 +32,5 @@ demo_data/tbank_demo_statement.csv text eol=crlf
 *.xlsx   binary
 *.xls    binary
 *.txt    text eol=lf
+SOURCE_FILES.txt text eol=lf
 *.mako   text eol=lf

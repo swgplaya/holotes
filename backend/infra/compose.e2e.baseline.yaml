@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+x-owner: &owner
+  org.holotes.baseline.owner: ${HOLOTES_BASELINE_OWNER:?missing disposable run}
+services:
+  db:
+    labels: *owner
+    pull_policy: never
+  migrate:
+    labels: *owner
+  server:
+    labels: *owner
+    environment:
+      HOLOTES_BASELINE_PROFILE: ${HOLOTES_BASELINE_PROFILE:?missing profile}
+      HOLOTES_BASELINE_STOP_MS: ${HOLOTES_BASELINE_STOP_MS:?missing deadline}
+  web:
+    labels: *owner
+    tmpfs: [/config]
+networks:
+  database:
+    labels: *owner
+  web:
+    labels: *owner
+volumes:
+  pgdata:
+    labels: *owner
+  web_tls:
+    labels: *owner

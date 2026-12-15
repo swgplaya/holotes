@@ -12,7 +12,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use holotes_application::identity::{AuditEvent, Error, Permission, Profile, SessionPolicy};
+use holotes_application::identity::{
+    AuditEvent, Error, ExpectedSession, Permission, Profile, SessionPolicy,
+};
 use holotes_domain::identity::{Role, normalize_login, valid_locale, valid_password};
 use holotes_postgres::identity::{Access, IdentityStore, UserChange};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -20,6 +22,8 @@ use subtle::ConstantTimeEq;
 use uuid::Uuid;
 
 mod banking;
+mod classification;
+mod rules;
 
 const SESSION: &str = "__Host-holotes_session";
 const CSRF: &str = "__Host-holotes_csrf";
@@ -32,6 +36,7 @@ pub struct Identity {
     passwords: Passwords,
     dummy: String,
     import_slots: std::sync::Arc<tokio::sync::Semaphore>,
+    import_writer: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Identity {
@@ -50,6 +55,7 @@ impl Identity {
             passwords,
             dummy,
             import_slots: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+            import_writer: std::sync::Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 }
@@ -68,6 +74,8 @@ pub fn routes(identity: Identity, config: &crate::config::HttpConfig) -> Router 
         .route("/users/{id}", axum::routing::patch(update))
         .route("/users/{id}/password", post(reset))
         .route("/audit", get(audit))
+        .merge(classification::routes())
+        .merge(rules::routes())
         .merge(banking::read_and_delete_routes())
         .fallback(|| async { Api(Error::NotFound) });
     standard
@@ -79,6 +87,7 @@ pub fn routes(identity: Identity, config: &crate::config::HttpConfig) -> Router 
             config.request_timeout,
         ))
         .merge(banking::write_routes())
+        .merge(rules::config_routes())
         .layer(middleware::from_fn_with_state(
             identity.clone(),
             browser_boundary,
@@ -105,6 +114,10 @@ impl IntoResponse for Api {
             Error::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
             Error::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             Error::Conflict => (StatusCode::CONFLICT, "conflict"),
+            Error::SessionChanged => (StatusCode::CONFLICT, "session_changed"),
+            Error::ClassificationConflict => (StatusCode::CONFLICT, "classification_conflict"),
+            Error::RuleCategoryUnknown => (StatusCode::BAD_REQUEST, "rule_category_unknown"),
+            Error::RuleCategoryAmbiguous => (StatusCode::CONFLICT, "rule_category_ambiguous"),
             Error::LastAdministrator => (StatusCode::CONFLICT, "last_administrator"),
             Error::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             Error::BankCapacity => (StatusCode::TOO_MANY_REQUESTS, "bank_capacity"),
@@ -209,6 +222,13 @@ async fn browser_boundary(State(state): State<Identity>, request: Request, next:
     } else {
         let origin = headers.get_all(header::ORIGIN);
         let proof = headers.get_all("x-csrf-token");
+        let fetch_site = headers.get_all("sec-fetch-site");
+        let valid_fetch_site = fetch_site.iter().count() == 0
+            || (fetch_site.iter().count() == 1
+                && fetch_site
+                    .iter()
+                    .next()
+                    .is_some_and(|v| v.as_bytes() == b"same-origin"));
         let matches = origin.iter().count() == 1
             && origin
                 .iter()
@@ -221,7 +241,7 @@ async fn browser_boundary(State(state): State<Identity>, request: Request, next:
                         bool::from(supplied.as_bytes().ct_eq(csrf_proof(secret).as_bytes()))
                     },
                 );
-        if matches && valid_proof {
+        if matches && valid_proof && valid_fetch_site {
             next.run(request).await
         } else {
             (
@@ -265,12 +285,30 @@ struct Proof {
     csrf_token: String,
 }
 
-async fn csrf(headers: HeaderMap) -> Response {
+fn expected_session(headers: &HeaderMap) -> Result<ExpectedSession, Api> {
+    let parse = |name| {
+        Uuid::parse_str(banking::single_header(headers, name)?).map_err(|_| Api(Error::Invalid))
+    };
+    Ok(ExpectedSession {
+        user_id: parse("x-expected-user-id")?,
+        session_id: parse("x-expected-session-id")?,
+    })
+}
+
+async fn csrf(State(state): State<Identity>, context: Context, headers: HeaderMap) -> Reply {
+    if headers.contains_key("x-expected-user-id") || headers.contains_key("x-expected-session-id") {
+        let expected = expected_session(&headers)?;
+        let principal = state
+            .store
+            .principal_without_touch(&context.access(&state)?)
+            .await?;
+        expected.require_match(&principal)?;
+    }
     if let Some(secret) = csrf_secret(&headers) {
-        return Json(Proof {
+        return Ok(Json(Proof {
             csrf_token: csrf_proof(secret),
         })
-        .into_response();
+        .into_response());
     }
     let nonce = token();
     let mut response = Json(Proof {
@@ -278,7 +316,7 @@ async fn csrf(headers: HeaderMap) -> Response {
     })
     .into_response();
     set_cookie(&mut response, CSRF, &nonce, 900);
-    response
+    Ok(response)
 }
 
 #[derive(Deserialize)]
@@ -351,7 +389,8 @@ async fn logout(State(s): State<Identity>, cx: Context) -> Reply {
 }
 
 async fn profile(State(s): State<Identity>, cx: Context) -> Reply {
-    let user = s.store.principal(&cx.access(&s)?).await?.user;
+    let principal = s.store.principal(&cx.access(&s)?).await?;
+    let user = principal.user;
     user.require(Permission::ManageProfile)?;
     let permissions = Permission::ALL
         .into_iter()
@@ -360,6 +399,7 @@ async fn profile(State(s): State<Identity>, cx: Context) -> Reply {
     let company_name = s.store.company_name().await?;
     Ok(Json(Profile {
         user,
+        current_session_id: principal.session_id,
         company_name,
         permissions,
     })

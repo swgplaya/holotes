@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 
+#[cfg(feature = "baseline-x100")]
+pub mod baseline;
 pub mod config;
 pub mod identity;
 pub mod password;

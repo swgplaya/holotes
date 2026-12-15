@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+services:
+  web:
+    ports: !override
+      - target: 443
+        host_ip: 127.0.0.1
+        protocol: tcp

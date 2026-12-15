@@ -289,7 +289,12 @@ function Pagination({
   );
 }
 
-export function Operations({ t, locale, onError }: Props) {
+export function Operations({
+  t,
+  locale,
+  onError,
+  bankVersion,
+}: Props & { bankVersion: number }) {
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(50);
   const [start, setStart] = useState("");
@@ -303,7 +308,7 @@ export function Operations({ t, locale, onError }: Props) {
   if (end) params.set("end", end);
   const { value, error } = usePage<Transactions>(
     "/transactions?" + params,
-    version,
+    version + bankVersion,
     onError,
   );
   const totals = [
@@ -507,8 +512,20 @@ export function Imports({
   onError,
   admin,
   userId,
+  sessionId,
+  onRevalidate,
   onOperations,
-}: Props & { admin: boolean; userId: string; onOperations: () => void }) {
+  bankVersion,
+  onClearSuccess,
+}: Props & {
+  admin: boolean;
+  userId: string;
+  sessionId: string;
+  onRevalidate: () => void;
+  onOperations: () => void;
+  bankVersion: number;
+  onClearSuccess: () => void;
+}) {
   const storageKey = `holotes-import-command:${userId}`;
   const [pending, setPending] = useState(() => storedCommand(storageKey));
   const [preview, setPreview] = useState<Preview>();
@@ -526,7 +543,7 @@ export function Imports({
   const dialog = useRef<HTMLDialogElement>(null);
   const batches = usePage<Page<Batch>>(
     `/imports?page=${page}`,
-    version,
+    version + bankVersion,
     onError,
   );
   useEffect(() => {
@@ -912,19 +929,17 @@ export function Imports({
             >
               {t("bank-delete-unlinked")}
             </button>
-            <button
-              type="button"
-              className="bank-danger-action"
+            <ClearBankJob
+              t={t}
+              userId={userId}
+              sessionId={sessionId}
               disabled={busy}
-              onClick={() =>
-                setRemoval({
-                  path: "/transactions/all",
-                  key: crypto.randomUUID(),
-                })
-              }
-            >
-              {t("bank-clear")}
-            </button>
+              onRevalidate={onRevalidate}
+              onSuccess={() => {
+                setSelected(undefined);
+                onClearSuccess();
+              }}
+            />
           </div>
         </section>
       )}
@@ -938,11 +953,9 @@ export function Imports({
         <h2>{t("bank-delete-title")}</h2>
         <p>
           {t(
-            removal?.path === "/transactions/all"
-              ? "bank-clear-confirm"
-              : removal?.path === "/transactions/unlinked"
-                ? "bank-unlinked-confirm"
-                : "bank-batch-confirm",
+            removal?.path === "/transactions/unlinked"
+              ? "bank-unlinked-confirm"
+              : "bank-batch-confirm",
           )}
         </p>
         <ErrorMessage error={error} t={t} />
@@ -975,5 +988,671 @@ export function Imports({
         </div>
       </dialog>
     </>
+  );
+}
+
+type ClearIntent = { key: string; revision: string; id?: string };
+type ClearResult = { batches: number; transactions: number };
+type ClearJob = {
+  status: "queued" | "running" | "succeeded" | "failed";
+  result: ClearResult | null;
+  error: "conflict" | "permission_revoked" | "deadline" | "unavailable" | null;
+};
+type ClearNotice =
+  | "storage"
+  | "lock"
+  | "unknown"
+  | "forbidden"
+  | "csrf"
+  | "missing"
+  | "conflict"
+  | "capacity"
+  | "unavailable"
+  | "invalid"
+  | "saved-id";
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+const isUuid = (value: unknown): value is string =>
+  typeof value === "string" &&
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+const isRevision = (value: unknown): value is string =>
+  typeof value === "string" &&
+  /^(0|[1-9][0-9]*)$/.test(value) &&
+  (value.length < 19 ||
+    (value.length === 19 && value <= "9223372036854775807"));
+
+function parseClearIntent(text: string | null): ClearIntent | null {
+  if (text === null) return null;
+  const value: unknown = JSON.parse(text);
+  if (
+    !isRecord(value) ||
+    !isUuid(value.key) ||
+    !isRevision(value.revision) ||
+    (value.id !== undefined && !isUuid(value.id))
+  )
+    throw new Error("storage");
+  return {
+    key: value.key,
+    revision: value.revision,
+    ...(typeof value.id === "string" ? { id: value.id } : {}),
+  };
+}
+
+function clearResult(value: unknown): ClearResult {
+  if (
+    !isRecord(value) ||
+    !Number.isSafeInteger(value.batches) ||
+    !Number.isSafeInteger(value.transactions) ||
+    (value.batches as number) < 0 ||
+    (value.transactions as number) < 0
+  )
+    throw new Error("invalid");
+  return {
+    batches: value.batches as number,
+    transactions: value.transactions as number,
+  };
+}
+
+function parseClearJob(value: unknown, id: string): ClearJob {
+  if (
+    !isRecord(value) ||
+    value.id !== id ||
+    value.type !== "clear_bank" ||
+    !["queued", "running", "succeeded", "failed"].includes(String(value.status))
+  )
+    throw new Error("invalid");
+  const status = value.status as ClearJob["status"];
+  if (status === "succeeded") {
+    if (value.error_code !== null) throw new Error("invalid");
+    return { status, result: clearResult(value.result), error: null };
+  }
+  if (status === "failed") {
+    if (
+      value.result !== null ||
+      !["conflict", "permission_revoked", "deadline", "unavailable"].includes(
+        String(value.error_code),
+      )
+    )
+      throw new Error("invalid");
+    return {
+      status,
+      result: null,
+      error: value.error_code as ClearJob["error"],
+    };
+  }
+  if (value.result !== null || value.error_code !== null)
+    throw new Error("invalid");
+  return { status, result: null, error: null };
+}
+
+class ClearHttpError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+  ) {
+    super(code);
+  }
+}
+
+async function clearFetch(
+  path: string,
+  init: RequestInit,
+  signal: AbortSignal,
+): Promise<{ status: number; body: unknown }> {
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  signal.addEventListener("abort", abort, { once: true });
+  if (signal.aborted) abort();
+  const timer = setTimeout(abort, 10000);
+  try {
+    const response = await fetch(`/api/v1${path}`, {
+      credentials: "same-origin",
+      cache: "no-store",
+      ...init,
+      signal: controller.signal,
+    });
+    const body: unknown = await response.json().catch(() => null);
+    if (!response.ok)
+      throw new ClearHttpError(
+        response.status,
+        isRecord(body) && typeof body.code === "string" ? body.code : "",
+      );
+    return { status: response.status, body };
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", abort);
+  }
+}
+
+function ClearBankJob({
+  t,
+  userId,
+  sessionId,
+  disabled,
+  onRevalidate,
+  onSuccess,
+}: {
+  t: Translate;
+  userId: string;
+  sessionId: string;
+  disabled: boolean;
+  onRevalidate: () => void;
+  onSuccess: () => void;
+}) {
+  const storageKey = `holotes-clear-bank-job:${userId}`;
+  const [saved, setSaved] = useState<ClearIntent | null>(null);
+  const savedRef = useRef<ClearIntent | null>(null);
+  savedRef.current = saved;
+  const [job, setJob] = useState<ClearJob>();
+  const [notice, setNotice] = useState<ClearNotice>();
+  const [busy, setBusy] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [scope, setScope] = useState<string>();
+  const [stopped, setStopped] = useState(false);
+  const [pollVersion, setPollVersion] = useState(0);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const lifetime = useRef(new AbortController());
+  const generation = useRef(0);
+  const inFlight = useRef(false);
+  const latest = useRef({ onRevalidate, onSuccess });
+  latest.current = { onRevalidate, onSuccess };
+  const headers = {
+    "X-Expected-User-Id": userId,
+    "X-Expected-Session-Id": sessionId,
+  };
+  const alive = (version: number) =>
+    !lifetime.current.signal.aborted && generation.current === version;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    lifetime.current = controller;
+    const storage = (event: StorageEvent) => {
+      if (event.key !== storageKey) return;
+      try {
+        const current = parseClearIntent(localStorage.getItem(storageKey));
+        const previous = savedRef.current;
+        if (
+          current?.key === previous?.key &&
+          current?.revision === previous?.revision &&
+          current?.id === previous?.id
+        )
+          return;
+        generation.current++;
+        savedRef.current = current;
+        setSaved(current);
+        setJob(undefined);
+        setNotice(undefined);
+        setStopped(false);
+        setBusy(false);
+        dialog.current?.close();
+      } catch {
+        setNotice("storage");
+      }
+    };
+    try {
+      setSaved(parseClearIntent(localStorage.getItem(storageKey)));
+    } catch {
+      setNotice("storage");
+    }
+    setReady(true);
+    window.addEventListener("storage", storage);
+    return () => {
+      generation.current++;
+      controller.abort();
+      window.removeEventListener("storage", storage);
+    };
+  }, [storageKey, sessionId]);
+
+  useEffect(() => {
+    if (scope !== undefined && !dialog.current?.open)
+      dialog.current?.showModal();
+  }, [scope]);
+
+  async function locked<T>(operation: () => T): Promise<T> {
+    if (!navigator.locks) throw new Error("lock");
+    try {
+      return await navigator.locks.request(
+        storageKey,
+        { mode: "exclusive", ifAvailable: true },
+        (lock) => {
+          if (!lock) throw new Error("lock");
+          if (lifetime.current.signal.aborted) throw new Error("cancelled");
+          return operation();
+        },
+      );
+    } catch (issue) {
+      if (
+        issue instanceof Error &&
+        (issue.message === "storage" || issue.message === "cancelled")
+      )
+        throw issue;
+      throw new Error("lock", { cause: issue });
+    }
+  }
+  function readStored(): ClearIntent | null {
+    try {
+      return parseClearIntent(localStorage.getItem(storageKey));
+    } catch {
+      throw new Error("storage");
+    }
+  }
+  function store(value: ClearIntent | null) {
+    try {
+      if (value) localStorage.setItem(storageKey, JSON.stringify(value));
+      else localStorage.removeItem(storageKey);
+      if (JSON.stringify(readStored()) !== JSON.stringify(value))
+        throw new Error("storage");
+    } catch {
+      throw new Error("storage");
+    }
+  }
+  function handle(issue: unknown, version: number, sent: boolean) {
+    if (!alive(version)) return;
+    if (issue instanceof ClearHttpError) {
+      if (
+        issue.status === 401 ||
+        (issue.status === 409 && issue.code === "session_changed")
+      ) {
+        generation.current++;
+        lifetime.current.abort();
+        latest.current.onRevalidate();
+        return;
+      }
+      if (issue.status === 403) {
+        if (issue.code === "csrf_rejected") {
+          setNotice("csrf");
+          return;
+        }
+        setNotice("forbidden");
+        latest.current.onRevalidate();
+        return;
+      }
+      if (issue.status === 404 && !sent) {
+        setNotice("missing");
+        return;
+      }
+      if (issue.status === 409) {
+        setNotice("conflict");
+        return;
+      }
+      if (issue.status === 429) {
+        setNotice("capacity");
+        return;
+      }
+      if (issue.status < 500 && issue.status !== 408) {
+        setNotice("invalid");
+        return;
+      }
+    }
+    if (
+      issue instanceof Error &&
+      (issue.message === "storage" || issue.message === "lock")
+    ) {
+      setNotice(issue.message);
+      return;
+    }
+    setNotice(sent ? "unknown" : "unavailable");
+  }
+
+  async function openConfirmation() {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setNotice(undefined);
+    const version = generation.current;
+    try {
+      const current = await locked(readStored);
+      if (!alive(version)) return;
+      if (
+        current &&
+        (!saved ||
+          current.key !== saved.key ||
+          current.revision !== saved.revision ||
+          current.id !== saved.id ||
+          !job ||
+          (job.status !== "succeeded" && job.status !== "failed"))
+      ) {
+        setSaved(current);
+        return;
+      }
+      const response = await clearFetch(
+        "/transactions/clear-scope",
+        { headers },
+        lifetime.current.signal,
+      );
+      if (!alive(version)) return;
+      if (
+        response.status !== 200 ||
+        !isRecord(response.body) ||
+        !isRevision(response.body.import_revision)
+      )
+        throw new Error("invalid");
+      setScope(response.body.import_revision);
+    } catch (issue) {
+      handle(issue, version, false);
+    } finally {
+      inFlight.current = false;
+      if (alive(version)) setBusy(false);
+    }
+  }
+
+  async function submit(confirmedRevision?: string, retry?: ClearIntent) {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setNotice(undefined);
+    const version = generation.current;
+    let sent = false;
+    let created = false;
+    let intent: ClearIntent | null = null;
+    try {
+      intent = await locked(() => {
+        const current = readStored();
+        if (confirmedRevision !== undefined) {
+          if (
+            current &&
+            (current.key !== saved?.key ||
+              current.revision !== saved.revision ||
+              current.id !== saved.id ||
+              !job ||
+              (job.status !== "succeeded" && job.status !== "failed"))
+          )
+            return current;
+          const next = {
+            key: crypto.randomUUID(),
+            revision: confirmedRevision,
+          };
+          store(next);
+          created = true;
+          return next;
+        }
+        return current;
+      });
+      if (!alive(version)) return;
+      setSaved(intent);
+      setScope(undefined);
+      dialog.current?.close();
+      if (
+        !intent ||
+        intent.id ||
+        (confirmedRevision !== undefined && !created) ||
+        (retry &&
+          (intent.key !== retry.key ||
+            intent.revision !== retry.revision ||
+            intent.id !== retry.id))
+      )
+        return;
+      setJob(undefined);
+      const proof = await clearFetch(
+        "/auth/csrf",
+        { headers },
+        lifetime.current.signal,
+      );
+      if (!alive(version)) return;
+      if (
+        proof.status !== 200 ||
+        !isRecord(proof.body) ||
+        typeof proof.body.csrf_token !== "string" ||
+        !/^[0-9a-f]{64}$/i.test(proof.body.csrf_token)
+      )
+        throw new Error("invalid");
+      const pending = intent;
+      const current = await locked(readStored);
+      if (!alive(version)) return;
+      if (
+        current?.key !== pending.key ||
+        current.revision !== pending.revision ||
+        current.id
+      ) {
+        setSaved(current);
+        return;
+      }
+      sent = true;
+      const accepted = await clearFetch(
+        "/transactions/all",
+        {
+          method: "DELETE",
+          headers: {
+            ...headers,
+            "X-CSRF-Token": proof.body.csrf_token,
+            "Idempotency-Key": pending.key,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ import_revision: pending.revision }),
+        },
+        lifetime.current.signal,
+      );
+      if (!alive(version)) return;
+      if (accepted.status === 200) {
+        const result = clearResult(accepted.body);
+        const current = await locked(() => {
+          const value = readStored();
+          if (
+            value?.key === pending.key &&
+            value.revision === pending.revision &&
+            !value.id
+          ) {
+            store(null);
+            return null;
+          }
+          return value;
+        });
+        if (!alive(version)) return;
+        setSaved(current);
+        if (!current) {
+          setJob({ status: "succeeded", result, error: null });
+          latest.current.onSuccess();
+        }
+        return;
+      }
+      if (
+        accepted.status !== 202 ||
+        !isRecord(accepted.body) ||
+        !isUuid(accepted.body.id)
+      )
+        throw new Error("invalid");
+      const result = { ...pending, id: accepted.body.id };
+      savedRef.current = result;
+      setSaved(result);
+      setStopped(false);
+      setPollVersion((n) => n + 1);
+      try {
+        const current = await locked(() => {
+          const value = readStored();
+          if (value?.key !== pending.key || value.revision !== pending.revision)
+            return value;
+          store(result);
+          return result;
+        });
+        if (alive(version) && current?.key !== pending.key) {
+          setSaved(current);
+          setJob(undefined);
+        }
+      } catch {
+        if (alive(version)) setNotice("saved-id");
+      }
+    } catch (issue) {
+      if (
+        issue instanceof ClearHttpError &&
+        issue.status === 409 &&
+        issue.code !== "session_changed" &&
+        intent &&
+        !intent.id
+      ) {
+        try {
+          const failed = intent;
+          const current = await locked(() => {
+            const value = readStored();
+            if (
+              value?.key === failed.key &&
+              value.revision === failed.revision &&
+              !value.id
+            ) {
+              store(null);
+              return null;
+            }
+            return value;
+          });
+          if (alive(version)) {
+            setSaved(current);
+            setJob(undefined);
+          }
+        } catch (storageIssue) {
+          handle(storageIssue, version, false);
+          return;
+        }
+      }
+      handle(issue, version, sent);
+    } finally {
+      inFlight.current = false;
+      if (alive(version)) setBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!saved?.id) return;
+    const id = saved.id;
+    const version = generation.current;
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    lifetime.current.signal.addEventListener("abort", stop, { once: true });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = Date.now() + 600000;
+    const poll = async () => {
+      try {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) {
+          setStopped(true);
+          return;
+        }
+        const requestController = new AbortController();
+        const abort = () => requestController.abort();
+        controller.signal.addEventListener("abort", abort, { once: true });
+        const requestTimer = setTimeout(abort, Math.min(10000, remaining));
+        let response: { status: number; body: unknown };
+        try {
+          response = await clearFetch(
+            `/transactions/clear-jobs/${encodeURIComponent(id)}`,
+            { headers },
+            requestController.signal,
+          );
+        } finally {
+          clearTimeout(requestTimer);
+          controller.signal.removeEventListener("abort", abort);
+        }
+        if (!alive(version) || controller.signal.aborted) return;
+        if (response.status !== 200) throw new Error("invalid");
+        const value = parseClearJob(response.body, id);
+        setJob(value);
+        setNotice((n) => (n === "saved-id" || n === "lock" ? n : undefined));
+        if (value.status === "succeeded" || value.status === "failed") {
+          setStopped(false);
+          if (value.status === "succeeded") latest.current.onSuccess();
+          return;
+        }
+        if (Date.now() + 5000 < deadline) timer = setTimeout(poll, 5000);
+        else setStopped(true);
+      } catch (issue) {
+        if (!controller.signal.aborted && alive(version)) {
+          handle(issue, version, false);
+          setStopped(true);
+        }
+      }
+    };
+    void poll();
+    return () => {
+      controller.abort();
+      lifetime.current.signal.removeEventListener("abort", stop);
+      if (timer) clearTimeout(timer);
+    };
+  }, [saved?.id, saved?.key, saved?.revision, pollVersion]);
+
+  const failureKeys = {
+    conflict: "bank-clear-failure-conflict",
+    permission_revoked: "bank-clear-failure-permission-revoked",
+    deadline: "bank-clear-failure-deadline",
+    unavailable: "bank-clear-failure-unavailable",
+  } as const;
+  const terminal = job?.status === "succeeded" || job?.status === "failed";
+  const active = !!saved?.id && !terminal;
+  return (
+    <div>
+      <button
+        type="button"
+        className="bank-danger-action"
+        disabled={disabled || busy || !ready || active || notice === "storage"}
+        onClick={() =>
+          saved && !saved.id
+            ? void submit(undefined, saved)
+            : void openConfirmation()
+        }
+      >
+        {t(saved && !saved.id ? "bank-clear-retry" : "bank-clear")}
+      </button>
+      {notice && <p role="alert">{t(`bank-clear-notice-${notice}`)}</p>}
+      {job && (
+        <div role="status">
+          <p>{t(`bank-clear-status-${job.status}`)}</p>
+          {job.status === "failed" && job.error && (
+            <p>{t(failureKeys[job.error])}</p>
+          )}
+          {job.status === "succeeded" && job.result && (
+            <p>
+              {t("bank-clear-result", {
+                batches: String(job.result.batches),
+                transactions: String(job.result.transactions),
+              })}
+            </p>
+          )}
+        </div>
+      )}
+      {stopped && (
+        <div>
+          <p role="status">{t("bank-clear-poll-stopped")}</p>
+          <button
+            type="button"
+            onClick={() => {
+              setStopped(false);
+              setPollVersion((n) => n + 1);
+            }}
+          >
+            {t("bank-clear-refresh")}
+          </button>
+        </div>
+      )}
+      <dialog
+        ref={dialog}
+        onClose={() => setScope(undefined)}
+        onCancel={(event) => {
+          if (busy) event.preventDefault();
+        }}
+      >
+        <h2>{t("bank-delete-title")}</h2>
+        <p>{t("bank-clear-confirm")}</p>
+        <p>{t("bank-clear-revision-warning")}</p>
+        <div className="bank-controls">
+          <button
+            type="button"
+            className="secondary"
+            autoFocus
+            disabled={busy}
+            onClick={() => dialog.current?.close()}
+          >
+            {t("bank-close")}
+          </button>
+          <button
+            type="button"
+            className="bank-danger-action"
+            disabled={busy || scope === undefined}
+            onClick={() => {
+              if (scope !== undefined) void submit(scope);
+            }}
+          >
+            {t("bank-delete-title")}
+          </button>
+        </div>
+      </dialog>
+    </div>
   );
 }

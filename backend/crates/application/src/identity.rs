@@ -15,6 +15,10 @@ pub enum Error {
     Forbidden,
     NotFound,
     Conflict,
+    SessionChanged,
+    ClassificationConflict,
+    RuleCategoryUnknown,
+    RuleCategoryAmbiguous,
     LastAdministrator,
     RateLimited,
     BankCapacity,
@@ -44,7 +48,7 @@ impl Permission {
         Self::ManageProfile,
     ];
 
-    fn allows(self, role: Role) -> bool {
+    pub fn allows(self, role: Role) -> bool {
         match role {
             Role::Administrator => true,
             Role::Editor => !matches!(
@@ -60,6 +64,7 @@ impl Permission {
 pub struct Profile {
     #[serde(flatten)]
     pub user: User,
+    pub current_session_id: Uuid,
     pub company_name: String,
     pub permissions: Vec<Permission>,
 }
@@ -115,12 +120,29 @@ pub struct AuditEvent {
     pub target_login: Option<String>,
     pub request_id: Option<String>,
     pub bank_batch_id: Option<Uuid>,
+    pub bank_transaction_id: Option<String>,
     pub occurred_at: i64,
 }
 
 pub struct Principal {
     pub user: User,
     pub session_id: Uuid,
+}
+
+#[derive(Clone, Copy)]
+pub struct ExpectedSession {
+    pub user_id: Uuid,
+    pub session_id: Uuid,
+}
+
+impl ExpectedSession {
+    pub fn require_match(self, principal: &Principal) -> Result<(), Error> {
+        if self.user_id == principal.user.id && self.session_id == principal.session_id {
+            Ok(())
+        } else {
+            Err(Error::SessionChanged)
+        }
+    }
 }
 
 pub struct Credentials {

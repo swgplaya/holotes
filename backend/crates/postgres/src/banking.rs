@@ -8,12 +8,15 @@ use holotes_application::{
 };
 use serde_json::{Value, json};
 use sqlx::{PgConnection, Postgres, Row, Transaction};
-use std::time::Instant;
+use std::{collections::HashMap, time::Instant};
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Error>;
-const BANK_WRITE_ROWS: usize = 500;
-const BANK_CLEAR_ROWS: i64 = 2_000;
+const FACT_ROWS: usize = 384;
+const FACT_BYTES: usize = 256 * 1024;
+// Fixed-width IDs, with a separate cap for the two FK checks per link.
+const LINK_ROWS: usize = 384;
+const LINK_BYTES: usize = 4 * 1024;
 
 fn db(error: sqlx::Error) -> Error {
     bank_db_error("statement")(error)
@@ -52,7 +55,6 @@ pub struct PreviewSource {
 pub enum Removal {
     Batch(Uuid),
     Unlinked,
-    All,
 }
 
 impl Removal {
@@ -60,7 +62,6 @@ impl Removal {
         match self {
             Self::Batch(id) => ("delete_batch", "bank_batch_deleted", Some(id)),
             Self::Unlinked => ("delete_unlinked", "bank_unlinked_deleted", None),
-            Self::All => ("clear_bank", "bank_cleared", None),
         }
     }
 }
@@ -125,7 +126,7 @@ async fn save_receipt(
 }
 
 impl IdentityStore {
-    async fn bank_write(
+    pub(crate) async fn bank_write(
         &self,
         access: &Access<'_>,
         permission: Permission,
@@ -133,27 +134,38 @@ impl IdentityStore {
     ) -> Result<(Transaction<'_, Postgres>, Uuid)> {
         let started = Instant::now();
         let mut tx = self.0.begin().await.map_err(bank_db_error("begin"))?;
+        let actor = Self::bank_write_on(&mut tx, access, permission, serialize, started).await?;
+        Ok((tx, actor))
+    }
+
+    async fn bank_write_on(
+        tx: &mut PgConnection,
+        access: &Access<'_>,
+        permission: Permission,
+        serialize: bool,
+        started: Instant,
+    ) -> Result<Uuid> {
         let begin_ms = started.elapsed().as_millis() as u64;
         // All banking mutations acquire the bank lock before user and session rows.
         // Lock the user before the session, matching credential/role administration.
         if serialize {
             let lock_started = Instant::now();
-            sqlx::query("SELECT pg_advisory_xact_lock(725619047114)")
+            let lock = sqlx::query("SELECT pg_advisory_xact_lock(725619047114)")
                 .execute(&mut *tx)
-                .await
-                .map_err(bank_db_error("bank_lock"))?;
-            tracing::info!(
-                begin_ms,
-                lock_wait_ms = lock_started.elapsed().as_millis() as u64,
-                "bank write acquired"
-            );
+                .await;
+            let lock_wait_ms = lock_started.elapsed().as_millis() as u64;
+            if let Err(error) = lock {
+                tracing::warn!(begin_ms, lock_wait_ms, "bank write lock failed");
+                return Err(bank_db_error("bank_lock")(error));
+            }
+            tracing::info!(begin_ms, lock_wait_ms, "bank write acquired");
         }
         sqlx::query_scalar::<_, Uuid>("SELECT u.id FROM holotes.users u JOIN holotes.sessions s ON s.user_id=u.id WHERE s.token_hash=$1 FOR SHARE OF u")
             .bind(access.token_hash).fetch_optional(&mut *tx).await.map_err(db)?
             .ok_or(Error::Unauthorized)?;
-        let principal = Self::principal_on(&mut tx, access).await?;
+        let principal = Self::principal_on(tx, access).await?;
         principal.user.require(permission)?;
-        Ok((tx, principal.user.id))
+        Ok(principal.user.id)
     }
 
     pub async fn save_preview(
@@ -168,6 +180,10 @@ impl IdentityStore {
         let size = i32::try_from(bytes.len()).map_err(|_| Error::Invalid)?;
         let id = Uuid::new_v4();
         let (mut tx, actor) = self.bank_write(access, Permission::EditData, false).await?;
+        #[cfg(feature = "baseline-x100")]
+        if parsed.errors.is_empty() && !parsed.rows.is_empty() {
+            crate::baseline::validated();
+        }
         sqlx::query("INSERT INTO holotes.original_files(sha256,size,content) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
             .bind(hash).bind(size).bind(bytes).execute(&mut *tx).await.map_err(db)?;
         sqlx::query("INSERT INTO holotes.import_previews(id,actor_id,original_sha,filename,parser_version,result_sha,valid)
@@ -224,11 +240,49 @@ impl IdentityStore {
         id: Uuid,
         key: Uuid,
         prepared: Option<&PreparedStatement>,
+        mut cancelled: tokio::sync::oneshot::Sender<()>,
     ) -> Result<Value> {
+        if cancelled.is_closed() {
+            return Err(Error::Unavailable);
+        }
+        // Let BEGIN finish so cancellation can always await an explicit rollback.
+        let started = Instant::now();
+        let mut tx = self.0.begin().await.map_err(bank_db_error("begin"))?;
+        // Keep ownership outside the cancellable work so even a failed lock
+        // or authorization is rolled back before handing off to the next writer.
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.closed() => Err(Error::Unavailable),
+            result = Self::confirm_on(&mut tx, access, id, key, prepared, started) => result,
+        };
+        if result.is_err() || cancelled.is_closed() {
+            if let Err(error) = tx.rollback().await {
+                bank_db_error("import_rollback")(error);
+            }
+            return Err(result.err().unwrap_or(Error::Unavailable));
+        }
+        let commit = Instant::now();
+        let committed = tx.commit().await;
+        tracing::info!(
+            commit_ms = commit.elapsed().as_millis() as u64,
+            committed = committed.is_ok(),
+            "bank import commit"
+        );
+        committed.map_err(bank_db_error("import_commit"))?;
+        result
+    }
+
+    async fn confirm_on(
+        tx: &mut PgConnection,
+        access: &Access<'_>,
+        id: Uuid,
+        key: Uuid,
+        prepared: Option<&PreparedStatement>,
+        started: Instant,
+    ) -> Result<Value> {
+        let actor = Self::bank_write_on(tx, access, Permission::EditData, true, started).await?;
         let request_hash = sha256(id.as_bytes());
-        let (mut tx, actor) = self.bank_write(access, Permission::EditData, true).await?;
-        if let Some(result) = receipt(&mut tx, actor, "confirm_import", key, &request_hash).await? {
-            tx.commit().await.map_err(db)?;
+        if let Some(result) = receipt(tx, actor, "confirm_import", key, &request_hash).await? {
             return Ok(result);
         }
         let prepared = prepared.ok_or(Error::Conflict)?;
@@ -244,56 +298,104 @@ impl IdentityStore {
         if !found {
             return Err(Error::Conflict);
         }
+        crate::baseline::validated();
         let batch = Uuid::new_v4();
         let received = i32::try_from(parsed.rows.len()).map_err(|_| Error::Invalid)?;
-        let mut inserted = 0_i32;
-        for rows in parsed.rows.chunks(BANK_WRITE_ROWS) {
-            inserted += insert_rows(&mut tx, rows).await?;
+        #[cfg(feature = "baseline-x100")]
+        {
+            // Refuse unknown settings. Keep lock waits within the old statement cap.
+            let expected: bool = sqlx::query_scalar(
+                "SELECT current_setting('statement_timeout')::interval = interval '3 seconds'
+                    AND current_setting('lock_timeout') = '0'",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(db)?;
+            if !expected {
+                return Err(Error::Unavailable);
+            }
+            sqlx::query("SET LOCAL lock_timeout = '3s'")
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
         }
+        let facts = Instant::now();
+        let (inserted, ids) = insert_facts(tx, &parsed.rows).await?;
+        tracing::info!(
+            facts_ms = facts.elapsed().as_millis() as u64,
+            "bank import facts"
+        );
         sqlx::query("INSERT INTO holotes.import_batches(id,preview_id,received,inserted,warnings) VALUES ($1,$2,$3,$4,$5)")
             .bind(batch).bind(id).bind(received).bind(inserted).bind(json!(parsed.warnings))
             .execute(&mut *tx).await.map_err(db)?;
         // Link statements include two FK checks per row. Keep their batch size
         // independent from fact insertion to stay within the SQL time budget.
-        for rows in parsed.rows.chunks(BANK_WRITE_ROWS) {
-            let hashes: Vec<_> = rows.iter().map(|row| row.source_hash.as_str()).collect();
-            let linked = sqlx::query(
+        let links = Instant::now();
+        let mut total = 0;
+        let limit = LINK_ROWS.min(LINK_BYTES / size_of::<i64>());
+        for (index, chunk) in ids.chunks(limit).enumerate() {
+            #[cfg(feature = "baseline-x100")]
+            crate::baseline::bulk(tx).await?;
+            #[cfg(not(feature = "baseline-x100"))]
+            crate::baseline::import_bulk(tx).await?;
+            let started = Instant::now();
+            let result = sqlx::query(
                 "INSERT INTO holotes.import_batch_operations(batch_id,transaction_id)
-                 SELECT $1,t.id FROM unnest($2::text[]) AS keys(source_hash)
-                 CROSS JOIN LATERAL (
-                     SELECT id FROM holotes.bank_transactions b
-                     WHERE b.source_hash=keys.source_hash LIMIT 1
-                 ) t ORDER BY t.id",
+                 SELECT $1,id FROM unnest($2::bigint[]) AS links(id) ORDER BY id",
             )
             .bind(batch)
-            .bind(hashes)
+            .bind(chunk)
             .execute(&mut *tx)
-            .await
-            .map_err(bank_db_error("link_batch_rows"))?
-            .rows_affected();
-            if linked != rows.len() as u64 {
+            .await;
+            log_chunk(
+                "links",
+                index + 1,
+                chunk.len(),
+                size_of_val(chunk),
+                started,
+                result.is_ok(),
+            );
+            let linked = result
+                .map_err(bank_db_error("link_batch_rows"))?
+                .rows_affected();
+            if linked != chunk.len() as u64 {
                 return Err(Error::Conflict);
             }
+            total += linked;
+            sqlx::query("SET LOCAL statement_timeout = '3s'")
+                .execute(&mut *tx)
+                .await
+                .map_err(db)?;
+        }
+        if total != received as u64 {
+            return Err(Error::Conflict);
+        }
+        #[cfg(feature = "baseline-x100")]
+        sqlx::query(
+            "SELECT set_config('statement_timeout','3s',true), set_config('lock_timeout','0',true)",
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(db)?;
+        tracing::info!(
+            links_ms = links.elapsed().as_millis() as u64,
+            "bank import links"
+        );
+        let revision_updated = sqlx::query("UPDATE holotes.bank_import_revision SET import_revision=import_revision+1 WHERE singleton")
+            .execute(&mut *tx).await.map_err(db)?.rows_affected();
+        if revision_updated != 1 {
+            return Err(Error::Unavailable);
         }
         let result = json!({"id":batch,"received":received,"inserted":inserted,"duplicates":received-inserted});
-        save_receipt(
-            &mut tx,
-            actor,
-            "confirm_import",
-            key,
-            &request_hash,
-            &result,
-        )
-        .await?;
+        save_receipt(tx, actor, "confirm_import", key, &request_hash, &result).await?;
         audit(
-            &mut tx,
+            tx,
             actor,
             access.request,
             "bank_import_confirmed",
             Some(batch),
         )
         .await?;
-        tx.commit().await.map_err(db)?;
         Ok(result)
     }
 
@@ -455,15 +557,6 @@ impl IdentityStore {
                 .rows_affected();
                 (0, transactions)
             }
-            Removal::All => {
-                let batches = sqlx::query("DELETE FROM holotes.import_batches")
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(bank_db_error("clear_batches"))?
-                    .rows_affected();
-                let transactions = clear_transactions(&mut tx).await?;
-                (batches, transactions)
-            }
         };
         let value = json!({"batches":batches,"transactions":transactions});
         save_receipt(&mut tx, actor, operation, key, &hash, &value).await?;
@@ -473,44 +566,162 @@ impl IdentityStore {
     }
 }
 
-async fn clear_transactions(conn: &mut PgConnection) -> Result<u64> {
-    let mut start = i64::MIN;
-    let mut total = 0;
-    loop {
-        let (count, last): (i64, Option<i64>) = sqlx::query_as(
-            "WITH boundary AS (
-                SELECT id FROM holotes.bank_transactions WHERE id >= $1 ORDER BY id OFFSET ($2::bigint - 1) LIMIT 1
-             ), deleted AS (
-                DELETE FROM holotes.bank_transactions
-                WHERE id >= $1 AND id <= coalesce((SELECT id FROM boundary), 9223372036854775807)
-                RETURNING id
-             )
-             SELECT count(*), max(id) FROM deleted",
-        )
-        .bind(start)
-        .bind(BANK_CLEAR_ROWS)
-        .fetch_one(&mut *conn)
-        .await
-        .map_err(bank_db_error("clear_transactions"))?;
-        total += count.unsigned_abs();
-        let Some(next) = last.and_then(|id| id.checked_add(1)) else {
-            return Ok(total);
-        };
-        if count < BANK_CLEAR_ROWS {
-            return Ok(total);
-        }
-        start = next;
-    }
+fn log_chunk(
+    stage: &'static str,
+    chunk_no: usize,
+    rows: usize,
+    payload_bytes: usize,
+    started: Instant,
+    ok: bool,
+) {
+    tracing::info!(
+        stage,
+        chunk_no,
+        rows,
+        payload_bytes,
+        elapsed_us = started.elapsed().as_micros() as u64,
+        ok,
+        "bank import chunk"
+    );
 }
 
-async fn insert_rows(conn: &mut PgConnection, rows: &[BankRow]) -> Result<i32> {
-    let data = serde_json::to_value(rows).map_err(|_| Error::Unavailable)?;
-    let inserted = sqlx::query(
-        "INSERT INTO holotes.bank_transactions(source_hash,posted_at,transaction_at,currency_code,amount_minor,signed_amount_minor,source_fields)
-         SELECT item->>'source_hash',(item->>'posted_at')::timestamp,(item->>'transaction_at')::timestamp,
-             'RUB',(item->>'amount_kopecks')::bigint,(item->>'signed_amount_kopecks')::bigint,item
-         FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS source(item,ordinal)
-         ORDER BY ordinal ON CONFLICT (source_hash) DO NOTHING",
-    ).bind(data).execute(conn).await.map_err(bank_db_error("insert_bank_facts"))?.rows_affected();
-    i32::try_from(inserted).map_err(|_| Error::Unavailable)
+async fn insert_facts(conn: &mut PgConnection, mut rows: &[BankRow]) -> Result<(i32, Vec<i64>)> {
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut inserted = 0;
+    let mut chunk_no = 0;
+    let mut pending = None;
+    while !rows.is_empty() {
+        chunk_no += 1;
+        let started = Instant::now();
+        let mut fields = Vec::new();
+        let mut bytes = 0;
+        for row in rows.iter().take(FACT_ROWS) {
+            let json = match pending.take() {
+                Some(json) => json,
+                None => serde_json::to_string(row).map_err(|_| Error::Unavailable)?,
+            };
+            // Count column payloads without protocol framing. An oversized but
+            // valid row travels alone. Carry at most one encoded row forward.
+            let size = json.len()
+                + row.source_hash.len()
+                + row.posted_at.len()
+                + row.transaction_at.as_deref().map_or(0, str::len)
+                + 2 * size_of::<i64>();
+            if !fields.is_empty() && bytes + size > FACT_BYTES {
+                pending = Some(json);
+                break;
+            }
+            bytes += size;
+            fields.push(json);
+        }
+        let (chunk, rest) = rows.split_at(fields.len());
+        rows = rest;
+        let hashes: Vec<_> = chunk.iter().map(|r| r.source_hash.as_str()).collect();
+        let posted: Vec<_> = chunk.iter().map(|r| r.posted_at.as_str()).collect();
+        let transactions: Vec<_> = chunk.iter().map(|r| r.transaction_at.as_deref()).collect();
+        let amounts = chunk
+            .iter()
+            .map(|r| r.amount_kopecks.parse::<i64>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::Unavailable)?;
+        let signed = chunk
+            .iter()
+            .map(|r| r.signed_amount_kopecks.parse::<i64>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|_| Error::Unavailable)?;
+        // Multi-array unnest pads shorter inputs with NULL.
+        if [
+            hashes.len(),
+            posted.len(),
+            transactions.len(),
+            amounts.len(),
+            signed.len(),
+        ]
+        .into_iter()
+        .any(|len| len != fields.len())
+        {
+            return Err(Error::Unavailable);
+        }
+        log_chunk("prepare", chunk_no, chunk.len(), bytes, started, true);
+        #[cfg(feature = "baseline-x100")]
+        crate::baseline::bulk(conn).await?;
+        #[cfg(not(feature = "baseline-x100"))]
+        crate::baseline::import_bulk(conn).await?;
+        let started = Instant::now();
+        let result = sqlx::query_as::<_, (String, i64)>(
+            "INSERT INTO holotes.bank_transactions(source_hash,posted_at,transaction_at,currency_code,amount_minor,signed_amount_minor,source_fields)
+             SELECT hash,posted::timestamp,transacted::timestamp,'RUB',amount,signed_amount,fields::jsonb
+             FROM unnest($1::text[],$2::text[],$3::text[],$4::bigint[],$5::bigint[],$6::text[])
+             WITH ORDINALITY AS src(hash,posted,transacted,amount,signed_amount,fields,ordinal)
+             ORDER BY ordinal ON CONFLICT (source_hash) DO NOTHING RETURNING source_hash,id",
+        )
+        .bind(&hashes).bind(posted).bind(transactions).bind(amounts).bind(signed).bind(fields)
+        .fetch_all(&mut *conn).await;
+        log_chunk(
+            "facts",
+            chunk_no,
+            chunk.len(),
+            bytes,
+            started,
+            result.is_ok(),
+        );
+        let new = result.map_err(bank_db_error("insert_bank_facts"))?;
+        sqlx::query("SET LOCAL statement_timeout = '3s'")
+            .execute(&mut *conn)
+            .await
+            .map_err(db)?;
+        inserted += i32::try_from(new.len()).map_err(|_| Error::Unavailable)?;
+        resolve_ids(conn, chunk_no, &hashes, new, &mut ids).await?;
+    }
+    Ok((inserted, ids))
+}
+
+async fn resolve_ids(
+    conn: &mut PgConnection,
+    chunk_no: usize,
+    hashes: &[&str],
+    new: Vec<(String, i64)>,
+    ids: &mut Vec<i64>,
+) -> Result<()> {
+    let mut resolved = HashMap::with_capacity(hashes.len());
+    for (hash, id) in new {
+        if resolved.insert(hash, id).is_some() {
+            return Err(Error::Conflict);
+        }
+    }
+    let missing: Vec<_> = hashes
+        .iter()
+        .copied()
+        .filter(|hash| !resolved.contains_key(*hash))
+        .collect();
+    if !missing.is_empty() {
+        // Separate statement under Bank, only for ON CONFLICT skips.
+        #[cfg(feature = "baseline-x100")]
+        crate::baseline::bulk(conn).await?;
+        let started = Instant::now();
+        let result = sqlx::query_as::<_, (String, i64)>(
+            "SELECT source_hash,id FROM holotes.bank_transactions WHERE source_hash=ANY($1::text[])",
+        ).bind(&missing).fetch_all(conn).await;
+        log_chunk(
+            "conflicts",
+            chunk_no,
+            missing.len(),
+            missing.iter().map(|hash| hash.len()).sum(),
+            started,
+            result.is_ok(),
+        );
+        for (hash, id) in result.map_err(bank_db_error("resolve_bank_facts"))? {
+            if resolved.insert(hash, id).is_some() {
+                return Err(Error::Conflict);
+            }
+        }
+    }
+    // Neither RETURNING nor the lookup guarantees input order.
+    for hash in hashes {
+        ids.push(resolved.remove(*hash).ok_or(Error::Conflict)?);
+    }
+    if !resolved.is_empty() {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }

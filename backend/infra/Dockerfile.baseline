@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+# Local runner only. The build context contains exactly the release manifest.
+FROM rust:1.100.0-bookworm@sha256:75d26c23c24cc6ea1cdabf0714a6bff8fd7bf3248716043fd7ae86dac7f41b94 AS build
+ARG HOLOTES_VERSION
+WORKDIR /workspace/source
+COPY . .
+RUN set -eu; \
+    tar -czf /tmp/holotes-corresponding-source.tar.gz --verbatim-files-from -T SOURCE_FILES.txt; \
+    xargs -r -d '\n' sha256sum < SOURCE_FILES.txt | sha256sum | cut -d ' ' -f 1 > /tmp/source-set
+WORKDIR /workspace/source/backend
+RUN cargo build --release --locked -p holotes-server --features baseline-x100
+RUN set -eu; \
+    build=$(sha256sum target/release/holotes-server | cut -d ' ' -f 1); \
+    archive=$(sha256sum /tmp/holotes-corresponding-source.tar.gz | cut -d ' ' -f 1); \
+    printf '{"version":"%s","buildId":"%s","sourceSetId":"%s","sourceSha256":"%s","license":"AGPL-3.0-only","sourceUrl":"/backend-source.tar.gz"}\n' \
+        "$HOLOTES_VERSION" "$build" "$(cat /tmp/source-set)" "$archive" > /tmp/backend-build-info.json
+
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+LABEL org.opencontainers.image.licenses="AGPL-3.0-only" org.holotes.diagnostic="baseline-x100"
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /workspace/source/backend/target/release/holotes-server /usr/local/bin/holotes-server
+COPY --from=build /tmp/holotes-corresponding-source.tar.gz /usr/share/doc/holotes/holotes-corresponding-source.tar.gz
+COPY --from=build /tmp/backend-build-info.json /usr/share/doc/holotes/backend-build-info.json
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/holotes/
+USER 10001:10001
+ENTRYPOINT ["/usr/local/bin/holotes-server"]
+CMD ["serve"]

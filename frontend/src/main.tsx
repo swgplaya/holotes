@@ -11,6 +11,8 @@ import { parseBuildInfo } from "./source-info";
 import { ErrorMessage } from "./error-message";
 import { Audit, Profile, Users } from "./pages";
 import { Imports, Operations } from "./banking";
+import { Classification } from "./classification";
+import { Rules } from "./rules";
 import "./styles.css";
 
 const brand = "HOLOTES";
@@ -111,19 +113,39 @@ function path() {
   return window.location.pathname.replace(/^\/+|\/+$/g, "");
 }
 
+const authSignal = "holotes-auth-changed";
+function signalAuthChange() {
+  try {
+    localStorage.setItem(authSignal, crypto.randomUUID());
+  } catch {
+    /* focus rechecks the profile */
+  }
+}
+
 function App() {
   const [user, setUser] = useState<Account>();
   const [screen, setScreen] = useState<Screen>("loading");
   const [page, setPage] = useState(path);
-  const [theme, setTheme] = useState(
-    () =>
-      localStorage.getItem("holotes-theme") ??
-      (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
-  );
-  const [attempt, setAttempt] = useState(0);
+  const [theme, setTheme] = useState(() => {
+    try {
+      return (
+        localStorage.getItem("holotes-theme") ??
+        (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light")
+      );
+    } catch {
+      return matchMedia("(prefers-color-scheme: dark)").matches
+        ? "dark"
+        : "light";
+    }
+  });
+  const authGeneration = useRef(0);
+  const authController = useRef<AbortController | null>(null);
+  const loginController = useRef<AbortController | null>(null);
+  const focusRecheckPending = useRef(false);
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState(false);
   const [navigation, setNavigation] = useState(false);
+  const [bankVersion, setBankVersion] = useState(0);
   const navToggle = useRef<HTMLButtonElement>(null);
   const navigationRegion = useRef<HTMLElement>(null);
   const mainContent = useRef<HTMLElement>(null);
@@ -131,7 +153,11 @@ function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
-    localStorage.setItem("holotes-theme", theme);
+    try {
+      localStorage.setItem("holotes-theme", theme);
+    } catch {
+      /* use the current in-memory theme */
+    }
   }, [theme]);
   useEffect(() => {
     document.documentElement.lang = locale;
@@ -153,23 +179,33 @@ function App() {
     mobile.addEventListener("change", closeOnDesktop);
     return () => mobile.removeEventListener("change", closeOnDesktop);
   }, []);
-  useEffect(() => {
+  const revalidate = useCallback(() => {
+    authController.current?.abort();
     const controller = new AbortController();
+    authController.current = controller;
+    const generation = ++authGeneration.current;
+    setUser(undefined);
+    setScreen("loading");
     async function start() {
       try {
         const { initialized } = await read<{ initialized: boolean }>(
           "/auth/status",
           controller.signal,
         );
+        if (controller.signal.aborted || generation !== authGeneration.current)
+          return;
         if (!initialized) {
           setScreen("setup");
           return;
         }
         const current = await read<Account>("/profile", controller.signal);
+        if (controller.signal.aborted || generation !== authGeneration.current)
+          return;
         setUser(current);
         setScreen("ready");
       } catch (issue) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || generation !== authGeneration.current)
+          return;
         setScreen(
           issue instanceof ApiError && issue.status === 401
             ? "login"
@@ -178,8 +214,31 @@ function App() {
       }
     }
     void start();
-    return () => controller.abort();
-  }, [attempt]);
+  }, []);
+
+  useEffect(() => {
+    const storage = (event: StorageEvent) => {
+      if (event.key === authSignal) revalidate();
+    };
+    const focus = () => {
+      if (loginController.current) {
+        focusRecheckPending.current = true;
+      } else {
+        revalidate();
+      }
+    };
+    window.addEventListener("storage", storage);
+    window.addEventListener("focus", focus);
+    revalidate();
+    return () => {
+      window.removeEventListener("storage", storage);
+      window.removeEventListener("focus", focus);
+      loginController.current = null;
+      focusRecheckPending.current = false;
+      authGeneration.current++;
+      authController.current?.abort();
+    };
+  }, [revalidate]);
 
   const handleError = useCallback((issue: unknown) => {
     if (issue instanceof ApiError && issue.status === 401) {
@@ -194,28 +253,67 @@ function App() {
     const data = new FormData(event.currentTarget);
     setBusy(true);
     setError(undefined);
+    authController.current?.abort();
+    const controller = new AbortController();
+    authController.current = controller;
+    loginController.current = controller;
+    const generation = ++authGeneration.current;
     try {
-      await write<User>("POST", "/auth/login", {
-        login: data.get("login"),
-        password: data.get("password"),
-      });
-      setUser(await read<Account>("/profile"));
+      await write<User>(
+        "POST",
+        "/auth/login",
+        {
+          login: data.get("login"),
+          password: data.get("password"),
+        },
+        undefined,
+        controller.signal,
+      );
+      if (controller.signal.aborted || generation !== authGeneration.current)
+        return;
+      signalAuthChange();
+      const current = await read<Account>("/profile", controller.signal);
+      if (controller.signal.aborted || generation !== authGeneration.current)
+        return;
+      setUser(current);
       setScreen("ready");
     } catch (issue) {
-      setError(issue);
+      if (!controller.signal.aborted && generation === authGeneration.current)
+        setError(issue);
     } finally {
       setBusy(false);
+      if (loginController.current === controller) {
+        loginController.current = null;
+        if (focusRecheckPending.current) {
+          focusRecheckPending.current = false;
+          revalidate();
+        }
+      }
     }
   }
 
   async function logout() {
     setBusy(true);
     setError(undefined);
+    authController.current?.abort();
+    const controller = new AbortController();
+    authController.current = controller;
+    const generation = ++authGeneration.current;
     try {
-      await write("POST", "/auth/logout");
+      await write(
+        "POST",
+        "/auth/logout",
+        undefined,
+        undefined,
+        controller.signal,
+      );
+      if (controller.signal.aborted || generation !== authGeneration.current)
+        return;
+      signalAuthChange();
       setUser(undefined);
       setScreen("login");
     } catch (issue) {
+      if (generation !== authGeneration.current) return;
       handleError(issue);
       if (!(issue instanceof ApiError && issue.status === 401)) setError(issue);
     } finally {
@@ -224,8 +322,7 @@ function App() {
   }
 
   function retry() {
-    setScreen("loading");
-    setAttempt(attempt + 1);
+    revalidate();
   }
   function toggleTheme() {
     setTheme(theme === "dark" ? "light" : "dark");
@@ -365,17 +462,22 @@ function App() {
   else if (currentPage === "users")
     content = <Users {...common} onUser={updateUser} user={user} />;
   else if (currentPage === "audit") content = <Audit {...common} />;
-  else if (currentPage === "operations") content = <Operations {...common} />;
-  else if (currentPage === "import")
+  else if (currentPage === "operations")
+    content = <Operations {...common} bankVersion={bankVersion} />;
+  else if (currentPage === "classification")
+    content = <Classification {...common} />;
+  else if (currentPage === "rules")
     content = (
-      <Imports
-        key={user.id}
-        {...common}
+      <Rules
+        key={`${user.id}:${user.current_session_id}`}
         userId={user.id}
-        onOperations={() => navigate("operations")}
+        sessionId={user.current_session_id}
+        onRevalidate={revalidate}
+        {...common}
         admin={user.permissions.includes("administer_financial_data")}
       />
     );
+  else if (currentPage === "import") content = null;
   else
     content = (
       <section className="panel placeholder">
@@ -465,6 +567,21 @@ function App() {
           <h1>{title}</h1>
           <ErrorMessage error={error} t={t} />
           {content}
+          {user.permissions.includes("read_data") && (
+            <div hidden={currentPage !== "import" || !allowed}>
+              <Imports
+                key={`${user.id}:${user.current_session_id}`}
+                {...common}
+                userId={user.id}
+                sessionId={user.current_session_id}
+                onRevalidate={revalidate}
+                onOperations={() => navigate("operations")}
+                admin={user.permissions.includes("administer_financial_data")}
+                bankVersion={bankVersion}
+                onClearSuccess={() => setBankVersion((value) => value + 1)}
+              />
+            </div>
+          )}
         </main>
         <SourceOffer t={t} />
       </div>

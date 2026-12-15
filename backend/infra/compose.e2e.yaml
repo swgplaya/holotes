@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+services:
+  migrate:
+    image: ${HOLOTES_E2E_RUNTIME_ID:?set the planned runtime image}
+    build: !reset null
+    pull_policy: never
+    environment:
+      HOLOTES_DB_NAME: ${HOLOTES_E2E_DATABASE:-holotes_dev}
+  server:
+    image: ${HOLOTES_E2E_RUNTIME_ID:?set the planned runtime image}
+    build: !reset null
+    pull_policy: never
+    environment:
+      HOLOTES_DB_NAME: ${HOLOTES_E2E_DATABASE:-holotes_dev}
+  web:
+    image: ${HOLOTES_E2E_WEB_ID:?set the planned web image}
+    build: !reset null
+    pull_policy: never

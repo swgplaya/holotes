@@ -61,11 +61,15 @@
       "get": {
         "operationId": "readCSRFProof",
         "summary": "Read CSRF proof",
+        "description": "Without expected headers, supports login and existing clients. Supply both expected UUID headers to require an authenticated matching session; partial or invalid pairs are rejected. Responses use Cache-Control: no-store.",
         "tags": [
           "auth"
         ],
         "security": [],
-        "parameters": [],
+        "parameters": [
+          { "name": "X-Expected-User-Id", "in": "header", "required": false, "schema": { "type": "string", "format": "uuid" } },
+          { "name": "X-Expected-Session-Id", "in": "header", "required": false, "schema": { "type": "string", "format": "uuid" } }
+        ],
         "responses": {
           "200": {
             "description": "OK",
@@ -94,6 +98,9 @@
               }
             }
           },
+          "400": { "$ref": "#/components/responses/Status400" },
+          "401": { "$ref": "#/components/responses/Status401" },
+          "409": { "description": "Expected session differs from the authenticated session (session_changed)." },
           "503": {
             "$ref": "#/components/responses/Status503"
           },
@@ -1405,6 +1412,7 @@
               "csrf_rejected",
               "not_found",
               "conflict",
+              "session_changed",
               "last_administrator",
               "rate_limited",
               "identity_unavailable",
@@ -1420,6 +1428,7 @@
       "Profile": {
         "type": "object",
         "properties": {
+          "current_session_id": { "type": "string", "format": "uuid", "description": "Identifier of the authenticated session, not a credential." },
           "id": {
             "type": "string",
             "format": "uuid"
@@ -1473,6 +1482,7 @@
           }
         },
         "required": [
+          "current_session_id",
           "id",
           "login",
           "role",

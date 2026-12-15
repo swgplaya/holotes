@@ -53,7 +53,7 @@ try {
     try {
         $arguments = @('test','--locked','-p','holotes-server','--test','postgres')
         if ($Release) { $arguments += '--release' }
-        Invoke-Checked $Cargo ($arguments + @('--','--ignored','--nocapture'))
+        Invoke-Checked $Cargo ($arguments + @('postgres_foundation','--','--exact','--ignored','--nocapture'))
     } finally { Pop-Location }
 } finally {
     try {

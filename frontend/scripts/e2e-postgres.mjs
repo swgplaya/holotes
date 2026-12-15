@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: 2026 swgplaya
+
+import { pathToFileURL } from "node:url";
+import { get } from "node:https";
+import { readFile } from "node:fs/promises";
+
+export function trustedHealth(url, ca, signal) {
+  return new Promise((resolve, reject) => {
+    const request = get(
+      url,
+      {
+        ca,
+        signal,
+        agent: false,
+        lookup: (_name, options, callback) => {
+          if (options.all)
+            callback(null, [{ address: "127.0.0.1", family: 4 }]);
+          else callback(null, "127.0.0.1", 4);
+        },
+      },
+      (response) => {
+        let body = "";
+        response.setEncoding("utf8");
+        response.on("error", reject);
+        response.on("data", (chunk) => {
+          body += chunk;
+          if (body.length > 4096)
+            request.destroy(new Error("Oversized health response"));
+        });
+        response.on("end", () =>
+          resolve({
+            status: response.statusCode,
+            requestId: response.headers["x-request-id"],
+            body,
+          }),
+        );
+      },
+    );
+    request.setTimeout(1500, () =>
+      request.destroy(new Error("HTTPS readiness timeout")),
+    );
+    request.on("error", reject);
+  });
+}
+
+// Use the migration bytes shipped by the selected image, including for a
+// previous release that predates this runner. SQLx hashes the unmodified SQL.
+export const artifactLedgerScript = String.raw`
+archive=/usr/share/doc/holotes/holotes-corresponding-source.tar.gz
+sha256sum "$archive"
+members=$(tar -tzf "$archive")
+files=$(printf '%s\n' "$members" | grep '^backend/crates/postgres/migrations/[^/]*\.sql$')
+printf '%s\n' "$files" | while IFS= read -r file; do
+  name=$(basename "$file")
+  case "$name" in *.down.sql) continue ;; esac
+  sql=$(mktemp /dev/shm/holotes-ledger.XXXXXXXX)
+  tar -xOzf "$archive" "$file" > "$sql"
+  hash=$(sha384sum "$sql")
+  rm "$sql"
+  version=$(printf '%s' "$name" | cut -d _ -f 1)
+  printf '%s|%s\n' "$version" "$(printf '%s' "$hash" | cut -d ' ' -f 1)"
+done
+`;
+
+export const ledgerQuery =
+  "SELECT version, encode(checksum, 'hex'), success FROM holotes._sqlx_migrations ORDER BY version";
+
+export function artifactLedger(image, sourceHash, output) {
+  const [archive, ...lines] = output.trim().split(/\r?\n/);
+  if (
+    !/^sha256:[a-f0-9]{64}$/.test(image) ||
+    !/^[a-f0-9]{64}$/.test(sourceHash) ||
+    archive?.split(" ")[0] !== sourceHash
+  )
+    throw new Error("Migration archive does not match the confirmed artifact");
+  const versions = new Map();
+  for (const line of lines) {
+    const match = /^(\d+)\|([a-f0-9]{96})$/.exec(line);
+    if (!match) throw new Error("Invalid artifact migration entry");
+    const version = BigInt(match[1]);
+    if (version < 1n || version > 9223372036854775807n || versions.has(version))
+      throw new Error("Invalid or duplicate artifact migration version");
+    versions.set(version, match[2]);
+  }
+  const sorted = [...versions].sort(([a], [b]) => (a < b ? -1 : 1));
+  if (!sorted.length) throw new Error("Empty artifact migration ledger");
+  return {
+    image,
+    sourceHash,
+    version: String(sorted.at(-1)[0]),
+    rows: sorted.map(([version, checksum]) => `${version}|${checksum}|t`),
+  };
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(process.argv[1]).href
+) {
+  switch (process.argv[2]) {
+    case "script":
+      process.stdout.write(artifactLedgerScript);
+      break;
+    case "query":
+      process.stdout.write(ledgerQuery);
+      break;
+    case "health": {
+      const url = new URL(process.argv[3]);
+      if (
+        url.protocol !== "https:" ||
+        url.hostname !== "localhost" ||
+        !/^\/health\/(live|ready)$/.test(url.pathname)
+      )
+        throw new Error("Expected disposable HTTPS health URL");
+      const ca = await readFile(process.argv[4]);
+      const evidence = await trustedHealth(url, ca, AbortSignal.timeout(2000));
+      process.stdout.write(JSON.stringify(evidence));
+      break;
+    }
+    case "validate": {
+      const { image, sourceHash, output } = JSON.parse(
+        Buffer.concat(await Array.fromAsync(process.stdin)).toString("utf8"),
+      );
+      process.stdout.write(
+        JSON.stringify(artifactLedger(image, sourceHash, output)),
+      );
+      break;
+    }
+    default:
+      throw new Error("Unknown migration ledger command");
+  }
+}

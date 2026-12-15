@@ -405,3 +405,14 @@ pub fn parse_statement(bytes: &[u8]) -> ParsedStatement {
         .sort_by(|a, b| (&a.posted_at, &a.payment_number).cmp(&(&b.posted_at, &b.payment_number)));
     result
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackgroundJobKind {
+    ApplyClassificationRules,
+    ClearBank,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearBankParametersV1 {
+    pub import_revision: String,
+}

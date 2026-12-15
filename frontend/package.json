@@ -15,6 +15,13 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "npm run locales && node --test src/*.test.ts",
+    "test:c2:contract": "node --test scripts/e2e-c2.contract.test.mjs",
+    "test:c2:p1": "node --test scripts/e2e-c2-p1.integration.test.mjs",
+    "test:c2:r04:observer": "node --test scripts/c2-upgrade-observer.test.mjs",
+    "test:c2:p16": "node --test scripts/c2-upgrade.integration.test.mjs",
+    "test:c2:p1:artifact": "node --test scripts/e2e-c2-p1-artifact.integration.test.mjs",
+    "test:c2:tls": "node --test scripts/e2e-c2-tls.integration.test.mjs",
+    "test:c2:powershell": "node --test scripts/e2e-c2-powershell.integration.test.mjs",
     "test:e2e": "playwright test",
     "test:compose": "node scripts/e2e.mjs",
     "build": "npm run typecheck && vite build && node scripts/corresponding-source.mjs"

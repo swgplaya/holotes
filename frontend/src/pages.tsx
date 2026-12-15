@@ -17,6 +17,13 @@ const actions = [
   "bank-batch-deleted",
   "bank-unlinked-deleted",
   "bank-cleared",
+  "classification-changed",
+  "category-created",
+  "rule-created",
+  "rule-changed",
+  "rule-deleted",
+  "rules-applied",
+  "rules-imported",
   "company-initialized",
   "login-succeeded",
   "login-failed",
@@ -518,6 +525,12 @@ export function Audit({ t, locale, onError }: Common) {
                             <>
                               <dt>{t("audit-bank-batch-id")}</dt>
                               <dd>{event.bank_batch_id}</dd>
+                            </>
+                          )}
+                          {event.bank_transaction_id && (
+                            <>
+                              <dt>{t("audit-bank-transaction-id")}</dt>
+                              <dd>{event.bank_transaction_id}</dd>
                             </>
                           )}
                         </dl>

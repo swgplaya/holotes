@@ -27,7 +27,7 @@ fn database(error: sqlx::Error) -> Error {
     }
 }
 
-fn user(row: &PgRow) -> User {
+pub(crate) fn user(row: &PgRow) -> User {
     User {
         id: row.get("id"),
         login: row.get("login"),
@@ -68,7 +68,7 @@ async fn insert_user(conn: &mut PgConnection, login: &str, hash: &str, role: Rol
 }
 
 async fn revoke_all(conn: &mut PgConnection, user: Uuid) -> Result<()> {
-    sqlx::query("UPDATE holotes.sessions SET revoked_at=clock_timestamp() WHERE user_id=$1 AND revoked_at IS NULL")
+    sqlx::query("UPDATE holotes.sessions SET revoked_at=clock_timestamp(), revocation_reason='security' WHERE user_id=$1 AND revoked_at IS NULL")
         .bind(user).execute(conn).await.map_err(database)?;
     Ok(())
 }
@@ -93,7 +93,7 @@ impl IdentityStore {
             .map_err(database)
     }
 
-    async fn write(&self) -> Result<Transaction<'_, Postgres>> {
+    pub(crate) async fn write(&self) -> Result<Transaction<'_, Postgres>> {
         let mut tx = self.0.begin().await.map_err(database)?;
         // A fixed installation-wide transaction lock covers bootstrap, recovery,
         // credential changes and the last-administrator invariant.
@@ -115,7 +115,7 @@ impl IdentityStore {
         let mut tx = self.write().await?;
         let inserted = sqlx::query(
             "INSERT INTO holotes.company_settings (name,time_zone)
-            SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=$2)
+            SELECT $1,$2 WHERE EXISTS(SELECT 1 FROM holotes.time_zone_names WHERE name=$2)
             ON CONFLICT DO NOTHING",
         )
         .bind(name)
@@ -129,10 +129,18 @@ impl IdentityStore {
                     .fetch_one(&mut *tx)
                     .await
                     .map_err(database)?;
-            return Err(if exists {
-                Error::Conflict
-            } else {
+            if exists {
+                return Err(Error::Conflict);
+            }
+            let populated: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM holotes.time_zone_names)")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(database)?;
+            return Err(if populated {
                 Error::Invalid
+            } else {
+                Error::Unavailable
             });
         }
         let admin = insert_user(&mut tx, login, hash, Role::Administrator).await?;
@@ -142,7 +150,7 @@ impl IdentityStore {
 
     pub async fn recover(&self, login: &str, hash: &str) -> Result<()> {
         let mut tx = self.write().await?;
-        let id = sqlx::query_scalar::<_, Uuid>("UPDATE holotes.users SET password_hash=$2, version=version+1,
+        let id = sqlx::query_scalar::<_, Uuid>("UPDATE holotes.users SET password_hash=$2, version=version+1, security_version=security_version+1,
             updated_at=clock_timestamp() WHERE login=$1 AND active AND role='administrator' RETURNING id")
             .bind(login).bind(hash).fetch_optional(&mut *tx).await.map_err(database)?.ok_or(Error::NotFound)?;
         revoke_all(&mut tx, id).await?;
@@ -208,7 +216,7 @@ impl IdentityStore {
         let user = user(&row);
         if let Some(previous) = previous {
             sqlx::query(
-                "UPDATE holotes.sessions SET revoked_at=clock_timestamp()
+                "UPDATE holotes.sessions SET revoked_at=clock_timestamp(), revocation_reason='security'
                 WHERE token_hash=$1 AND revoked_at IS NULL",
             )
             .bind(previous)
@@ -271,6 +279,23 @@ impl IdentityStore {
         Self::principal_on(&mut conn, access).await
     }
 
+    pub async fn principal_without_touch(&self, access: &Access<'_>) -> Result<Principal> {
+        let query = format!(
+            "SELECT {USER_FIELDS}, s.session_id FROM holotes.users JOIN (SELECT id AS session_id,user_id FROM holotes.sessions WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>statement_timestamp() AND last_seen_at+make_interval(secs => $2::bigint::double precision)>statement_timestamp()) s ON s.user_id=users.id WHERE users.active"
+        );
+        let row = sqlx::query(sqlx::AssertSqlSafe(query))
+            .bind(access.token_hash)
+            .bind(access.idle)
+            .fetch_optional(&self.0)
+            .await
+            .map_err(database)?
+            .ok_or(Error::Unauthorized)?;
+        Ok(Principal {
+            user: user(&row),
+            session_id: row.get("session_id"),
+        })
+    }
+
     pub async fn sessions(&self, access: &Access<'_>) -> Result<Vec<Session>> {
         let mut tx = self.write().await?;
         let principal = Self::principal_on(&mut tx, access).await?;
@@ -301,11 +326,16 @@ impl IdentityStore {
             return Err(Error::Invalid);
         }
         let updated = sqlx::query(
-            "UPDATE holotes.sessions SET revoked_at=clock_timestamp()
+            "UPDATE holotes.sessions SET revoked_at=clock_timestamp(), revocation_reason=$3
             WHERE id=$1 AND user_id=$2 AND revoked_at IS NULL",
         )
         .bind(id)
         .bind(p.user.id)
+        .bind(if session.is_some() {
+            "security"
+        } else {
+            "logout"
+        })
         .execute(&mut *tx)
         .await
         .map_err(database)?;
@@ -410,7 +440,7 @@ impl IdentityStore {
             UserChange::ResetPassword(hash) => ("password_hash=$2", hash, "password_reset", true),
         };
         let query = format!(
-            "UPDATE holotes.users SET {assignment}, version=version+1, updated_at=clock_timestamp() WHERE id=$1 RETURNING {USER_FIELDS}"
+            "UPDATE holotes.users SET {assignment}, version=version+1, security_version=security_version+1, updated_at=clock_timestamp() WHERE id=$1 RETURNING {USER_FIELDS}"
         );
         let updated = sqlx::query(sqlx::AssertSqlSafe(query))
             .bind(id)
@@ -466,7 +496,7 @@ impl IdentityStore {
         if actor.id != credentials.id {
             return Err(Error::Unauthorized);
         }
-        let updated = sqlx::query("UPDATE holotes.users SET password_hash=$3,version=version+1, updated_at=clock_timestamp()
+        let updated = sqlx::query("UPDATE holotes.users SET password_hash=$3,version=version+1,security_version=security_version+1, updated_at=clock_timestamp()
             WHERE id=$1 AND password_hash=$2").bind(actor.id).bind(credentials.password_hash).bind(new_hash)
             .execute(&mut *tx).await.map_err(database)?;
         if updated.rows_affected() != 1 {
@@ -496,7 +526,7 @@ impl IdentityStore {
             .await?
             .user
             .require_admin()?;
-        let rows = sqlx::query("SELECT e.id,e.action,e.actor_id,e.target_id,e.request_id,e.bank_batch_id,
+        let rows = sqlx::query("SELECT e.id,e.action,e.actor_id,e.target_id,e.request_id,e.bank_batch_id,e.bank_transaction_id::text AS bank_transaction_id,
             actor.login AS actor_login,target.login AS target_login,extract(epoch from e.occurred_at)::bigint AS occurred_at
             FROM holotes.audit_events e
             LEFT JOIN holotes.users actor ON actor.id=e.actor_id
@@ -515,6 +545,7 @@ impl IdentityStore {
                 target_login: r.get("target_login"),
                 request_id: r.get("request_id"),
                 bank_batch_id: r.get("bank_batch_id"),
+                bank_transaction_id: r.get("bank_transaction_id"),
                 occurred_at: r.get("occurred_at"),
             })
             .collect())

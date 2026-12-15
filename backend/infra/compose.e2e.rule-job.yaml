@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: 2026 swgplaya
+services:
+  server:
+    image: ${HOLOTES_E2E_RULE_JOB_IMAGE:?set the verified rule-job test image}
+    build: !reset null
+    pull_policy: never
+    user: "${HOLOTES_E2E_RULE_JOB_USER:-10001:10001}"
+    entrypoint: ["/usr/local/bin/holotes-server-test"]
+    command:
+      - --ignored
+      - --exact
+      - rule_job_test_server::serve_with_rule_job_barrier
+      - --nocapture
+    environment:
+      HOLOTES_TEST_BARRIER_DIR: /run/holotes-rule-job-barrier
+      HOLOTES_TEST_RUN_ID: ${HOLOTES_E2E_RULE_JOB_RUN_ID:?set the barrier run ID}
+    volumes:
+      - type: bind
+        source: ${HOLOTES_E2E_RULE_JOB_DIRECTORY:?set the owned barrier directory}
+        target: /run/holotes-rule-job-barrier
+        bind:
+          create_host_path: false
