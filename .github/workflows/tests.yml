@@ -86,6 +86,7 @@ jobs:
             printf 'diagnostics-write-failed\n' >&2
             exit 1
           fi
+      - run: docker logout
       - run: docker build --target msrv -f backend/Dockerfile .
       - name: Prepare verified Linux test and runtime images
         id: artifacts
