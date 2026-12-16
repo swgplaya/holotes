@@ -1339,7 +1339,13 @@ async function browser(discovery, phase, expected, parent = main) {
       report.globalErrors.some((item) => !item || item.id !== null) ||
       (report.status === "passed" && report.globalErrors.length > 0) ||
       (report.status === "passed" &&
-        report.tests.some((test) => test.attempts.at(-1)?.status !== "passed"))
+        (discovery
+          ? report.tests.some((test) => test.attempts.length !== 0) ||
+            report.failureEvents.length !== 0 ||
+            report.lastStarted != null
+          : report.tests.some(
+              (test) => test.attempts.at(-1)?.status !== "passed",
+            )))
     )
       reportState = "invalid-schema";
   }
@@ -1558,7 +1564,7 @@ async function browser(discovery, phase, expected, parent = main) {
   const primaryFailure = processFirst
     ? processFallback()
     : (asPrimary(failureEvents[0]) ??
-      (reportFailure
+      (reportFailure || !reportValid
         ? reportFallback()
         : processSummary.outcome === "passed"
           ? null

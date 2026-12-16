@@ -4,19 +4,22 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { createContext, Script } from "node:vm";
 import {
   lstat,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
+import ts from "typescript";
 import AcceptanceReporter from "./e2e-reporter.mjs";
 import {
   extractPreparedArtifact,
@@ -45,20 +48,199 @@ const commit = "b".repeat(40);
 const id = "case-fixture-01";
 const sourceFile = "frontend/e2e/rules.spec.ts";
 
+function workflowSteps(source) {
+  const lines = source.replaceAll("\r\n", "\n").split("\n");
+  const jobs = lines.flatMap((line, index) =>
+    line === "  linux-integration:" ? [index] : [],
+  );
+  assert.equal(jobs.length, 1, "workflow linux-integration job must be unique");
+  const jobEnd = lines.findIndex(
+    (line, index) => index > jobs[0] && /^  [A-Za-z0-9_-]+:\s*$/.test(line),
+  );
+  const jobLines = lines.slice(jobs[0], jobEnd === -1 ? lines.length : jobEnd);
+  const stepsHeaders = jobLines.flatMap((line, index) =>
+    index > 0 && line === "    steps:" ? [index + jobs[0]] : [],
+  );
+  assert.equal(stepsHeaders.length, 1, "workflow steps list must be unique");
+  const result = [];
+  let current;
+  for (const line of lines.slice(stepsHeaders[0] + 1)) {
+    if (/^ {6}- /.test(line)) {
+      current = { lines: [line] };
+      result.push(current);
+    } else if (current && (/^ {8}/.test(line) || line === "")) {
+      current.lines.push(line);
+    } else if (current) {
+      break;
+    } else if (line.trim()) {
+      break;
+    }
+  }
+  assert.ok(result.length, "workflow steps list is empty");
+  return result.map((step) => {
+    const fields = [];
+    const first = step.lines[0].match(
+      /^      - ([A-Za-z0-9_-]+):(?:\s*(.*))?$/,
+    );
+    assert.ok(first, "unsupported first workflow step field");
+    fields.push({ key: first[1], value: first[2] ?? "", indent: 8 });
+    for (const line of step.lines.slice(1)) {
+      const field = line.match(/^        ([A-Za-z0-9_-]+):(?:\s*(.*))?$/);
+      if (field)
+        fields.push({ key: field[1], value: field[2] ?? "", indent: 8 });
+    }
+    return { lines: step.lines, fields };
+  });
+}
+
+function workflowStep(source, stepName) {
+  const matches = workflowSteps(source).filter((step) => {
+    const names = step.fields.filter((field) => field.key === "name");
+    assert.ok(
+      names.length <= 1,
+      `workflow step has ambiguous name: ${stepName}`,
+    );
+    return names.length === 1 && names[0].value === stepName;
+  });
+  assert.equal(
+    matches.length,
+    1,
+    `workflow step missing or repeated: ${stepName}`,
+  );
+  return matches[0];
+}
+
 function workflowRunBlock(source, stepName) {
-  const marker = `- name: ${stepName}`;
-  const start = source.indexOf(marker);
-  assert.notEqual(start, -1, `workflow step missing: ${stepName}`);
-  const runStart = source.indexOf("        run: |\n", start);
-  assert.notEqual(runStart, -1, `workflow run block missing: ${stepName}`);
-  const bodyStart = runStart + "        run: |\n".length;
-  const next = source.indexOf("      - ", bodyStart);
-  const body = source.slice(bodyStart, next === -1 ? source.length : next);
-  return body
-    .split(/\r?\n/)
-    .map((line) => (line.startsWith("          ") ? line.slice(10) : line))
-    .join("\n")
-    .replace(/\n+$/, "\n");
+  const step = workflowStep(source, stepName);
+  const runs = step.fields.filter((field) => field.key === "run");
+  assert.equal(
+    runs.length,
+    1,
+    `workflow run block must be unique: ${stepName}`,
+  );
+  assert.equal(
+    runs[0].value,
+    "|",
+    `unsupported workflow run block: ${stepName}`,
+  );
+  const runLine = step.lines.findIndex((line) =>
+    /^        run: \|\s*$/.test(line),
+  );
+  assert.notEqual(runLine, -1, `workflow run block missing: ${stepName}`);
+  const body = [];
+  for (const line of step.lines.slice(runLine + 1)) {
+    if (line && !/^ {10}/.test(line)) break;
+    if (line && !line.startsWith("          "))
+      assert.fail(
+        `workflow run body dedented before its block boundary: ${stepName}`,
+      );
+    body.push(line ? line.slice(10) : "");
+  }
+  assert.ok(
+    body.some((line) => line.trim()),
+    `workflow run body is empty: ${stepName}`,
+  );
+  return `${body.join("\n").replace(/\n+$/, "")}\n`;
+}
+
+function workflowField(step, key) {
+  const fields = step.fields.filter((field) => field.key === key);
+  assert.equal(fields.length, 1, `workflow field must be unique: ${key}`);
+  return fields[0].value;
+}
+
+function runnerFunction(source, functionName) {
+  const file = ts.createSourceFile(
+    "e2e.mjs",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS,
+  );
+  const declarations = file.statements.filter(
+    (statement) =>
+      ts.isFunctionDeclaration(statement) &&
+      statement.name?.text === functionName,
+  );
+  assert.equal(
+    declarations.length,
+    1,
+    `runner function must be unique: ${functionName}`,
+  );
+  return source.slice(declarations[0].pos, declarations[0].end);
+}
+
+async function exerciseRunnerBrowser({
+  source,
+  report,
+  discovery = true,
+  phase = "functional",
+  expected,
+  outcome = "passed",
+}) {
+  const outputDirectory = await mkdtemp(
+    join(tmpdir(), "holotes-runner-contract-"),
+  );
+  const localDiagnostic = {
+    currentPhase: null,
+    playwright: {},
+    results: {},
+  };
+  const mockExecute = async (_executable, _command, options) => {
+    await writeFile(
+      options.env.HOLOTES_E2E_PLAYWRIGHT_REPORT,
+      JSON.stringify(report),
+    );
+    return {
+      outcome,
+      code: outcome === "passed" ? 0 : outcome === "timeout" ? null : 101,
+      signal: null,
+      durationMs: 17,
+      closed: true,
+      firstFailure: outcome === "timeout" ? "timeout" : null,
+    };
+  };
+  const context = createContext({
+    diagnostic: localDiagnostic,
+    extended: undefined,
+    join,
+    outputDirectory,
+    expected,
+    phase,
+    process,
+    npmRoot: join(root, "frontend"),
+    env: {},
+    launcherEnvironment: () => ({}),
+    x1: false,
+    eventFile: null,
+    selection: null,
+    parent: null,
+    execute: mockExecute,
+    stage: () => ({}),
+    recordProcess: () => {},
+    readFile,
+    lstat,
+    projectDiagnostic,
+    formatDiagnosticSummary,
+    describeError: (error) => error?.message ?? String(error),
+    commandError: () => new Error("synthetic child failure"),
+    id: "abcdef123456",
+  });
+  try {
+    const browser = new Script(
+      `(${runnerFunction(source, "browser")})`,
+    ).runInContext(context);
+    try {
+      return {
+        tests: await browser(discovery, phase, expected, {}),
+        diagnostic: localDiagnostic,
+      };
+    } catch (error) {
+      return { error, diagnostic: localDiagnostic };
+    }
+  } finally {
+    await rm(outputDirectory, { recursive: true, force: true });
+  }
 }
 
 function gitBashPath(path) {
@@ -70,19 +252,63 @@ function gitBashPath(path) {
 async function runWorkflowBlock(source, stepName, directory, extra = {}) {
   const bash =
     process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "bash";
-  const { prefix = "", ...extraEnv } = extra;
+  const {
+    prefix = "",
+    outputFile = join(directory, "github-output"),
+    ...extraEnv
+  } = extra;
+  const step = workflowStep(source, stepName);
+  assert.equal(
+    workflowField(step, "shell"),
+    "bash",
+    `${stepName} must use Bash`,
+  );
+  const workflowEnv = {};
+  const artifactIds = {
+    verify: `sha256:b${"a".repeat(63)}`,
+    runtime: `sha256:c${"a".repeat(63)}`,
+  };
+  for (const line of step.lines) {
+    const item = line.match(
+      /^          ([A-Z][A-Z0-9_]*): \$\{\{ steps\.artifacts\.outputs\.(verify|runtime) \}\}$/,
+    );
+    if (!item) continue;
+    workflowEnv[item[1]] = artifactIds[item[2]];
+  }
+  const workingDirectories = step.fields.filter(
+    (field) => field.key === "working-directory",
+  );
+  assert.ok(
+    workingDirectories.length <= 1,
+    `${stepName} has ambiguous working-directory`,
+  );
+  const workingDirectory = workingDirectories[0]?.value || ".";
+  assert.ok(
+    !workingDirectory.split(/[\\/]/).includes(".."),
+    "workflow working-directory escapes repository",
+  );
+  const cwd = join(root, workingDirectory);
+  assert.ok(
+    (await lstat(cwd)).isDirectory(),
+    `workflow working-directory missing: ${workingDirectory}`,
+  );
   const script = `${prefix}\n${workflowRunBlock(source, stepName)}`;
-  return run(bash, ["--noprofile", "--norc", "-c", script], {
-    cwd: root,
-    windowsHide: true,
-    timeout: 15_000,
-    env: {
-      ...process.env,
-      RUNNER_TEMP: gitBashPath(directory),
-      GITHUB_OUTPUT: gitBashPath(join(directory, "github-output")),
-      ...extraEnv,
+  return run(
+    bash,
+    ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+    {
+      cwd,
+      windowsHide: true,
+      timeout: 15_000,
+      env: {
+        ...process.env,
+        RUNNER_TEMP: gitBashPath(directory),
+        GITHUB_OUTPUT: gitBashPath(outputFile),
+        ...workflowEnv,
+        ...extraEnv,
+      },
     },
-  });
+  );
 }
 
 async function runWorkflowFailure(source, stepName, directory, extra = {}) {
@@ -399,10 +625,130 @@ test("C3: unstarted stages may be absent; unexpected stage files are rejected", 
   );
 });
 
+test("C2/C3/C4: workflow step parser respects job and step boundaries", () => {
+  const first = [
+    "jobs:",
+    "  linux-integration:",
+    "    steps:",
+    "      - working-directory: frontend",
+    "        name: Playwright over isolated HTTPS",
+    "        shell: bash",
+    "        run: |",
+    "          printf 'line one\\n'",
+    "          if true; then",
+    "            printf 'nested\\n'",
+    "          fi",
+    "        env:",
+    "          VALUE: synthetic",
+    "      - run: |",
+    "          printf 'neighbor\\n'",
+    "      - name: Upload diagnostics",
+    "        with:",
+    "          name: Nested decoy",
+    "          path: |",
+    "            one.json",
+    "      - name: Next job step",
+    "        run: |",
+    "          printf 'after upload\\n'",
+    "        uses: actions/example@v1",
+    "  frontend:",
+    "    steps:",
+    "      - name: Playwright over isolated HTTPS",
+    "        run: |",
+    "          printf 'wrong job\\n'",
+  ].join("\r\n");
+  assert.equal(
+    workflowRunBlock(first, "Playwright over isolated HTTPS"),
+    "printf 'line one\\n'\nif true; then\n  printf 'nested\\n'\nfi\n",
+  );
+  const upload = workflowStep(first, "Upload diagnostics");
+  assert.equal(workflowField(upload, "name"), "Upload diagnostics");
+  assert.throws(
+    () => workflowRunBlock(first, "Upload diagnostics"),
+    /run block must be unique/,
+  );
+  assert.throws(
+    () =>
+      workflowStep(
+        first.replace(
+          "        name: Playwright over isolated HTTPS",
+          "        name: Playwright over isolated HTTPS\r\n      - name: Playwright over isolated HTTPS\r\n        run: |\r\n          printf 'duplicate\\n'",
+        ),
+        "Playwright over isolated HTTPS",
+      ),
+    /missing or repeated/,
+  );
+  assert.throws(
+    () =>
+      workflowStep(
+        first.replace(
+          "        name: Playwright over isolated HTTPS",
+          "        with:\r\n          name: Playwright over isolated HTTPS",
+        ),
+        "Playwright over isolated HTTPS",
+      ),
+    /missing or repeated/,
+  );
+  assert.throws(
+    () =>
+      workflowRunBlock(
+        first.replace(
+          "        run: |\r\n          printf 'line one\\n'",
+          "        run: |\r\n          printf 'line one\\n'\r\n        run: |\r\n          printf 'second body\\n'",
+        ),
+        "Playwright over isolated HTTPS",
+      ),
+    /must be unique/,
+  );
+  assert.throws(
+    () =>
+      workflowRunBlock(
+        first.replace(
+          "        run: |\r\n          printf 'line one\\n'",
+          "        run: |\r\n        env:",
+        ),
+        "Playwright over isolated HTTPS",
+      ),
+    /run body is empty/,
+  );
+  const firstKeyName = first.replace(
+    "      - working-directory: frontend\r\n        name: Playwright over isolated HTTPS",
+    "      - name: Playwright over isolated HTTPS\r\n        working-directory: frontend",
+  );
+  assert.equal(
+    workflowField(
+      workflowStep(firstKeyName, "Playwright over isolated HTTPS"),
+      "working-directory",
+    ),
+    "frontend",
+  );
+});
+
+test("C2/C3/C4: workflow runner applies Actions errexit and pipefail semantics", async (t) => {
+  const workflow = [
+    "jobs:",
+    "  linux-integration:",
+    "    steps:",
+    "      - name: Shell semantics",
+    "        shell: bash",
+    "        run: |",
+    "          false | true",
+    "          printf 'pipefail disabled\\n'",
+  ].join("\n");
+  const directory = await tempDir(t, "holotes-workflow-shell-");
+  const failure = await runWorkflowFailure(
+    workflow,
+    "Shell semantics",
+    directory,
+  );
+  assert.equal(failure.code, 1);
+  assert.doesNotMatch(failure.stdout, /pipefail disabled/);
+});
+
 test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts", async (t) => {
   if (process.platform === "win32") {
     t.skip(
-      "Git Bash on Windows cannot enforce the Linux runner's mode-700 contract",
+      "Linux workflow wrappers require a Linux environment for mode-700 assertions",
     );
     return;
   }
@@ -414,22 +760,43 @@ test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts"
     directory,
   );
   assert.equal(privateChannel.stderr, "");
-  assert.ok((await lstat(join(directory, "holotes-public"))).isDirectory());
-  assert.ok((await lstat(join(directory, "holotes-stages"))).isDirectory());
+  for (const name of ["holotes-public", "holotes-stages"]) {
+    const info = await lstat(join(directory, name));
+    assert.ok(info.isDirectory());
+    assert.equal(info.mode & 0o777, 0o700, `${name} must be private`);
+  }
 
-  const digestOutput = `sha256:${"a".repeat(64)}`;
+  const verifyDigest = `sha256:b${"a".repeat(63)}`;
+  const runtimeDigest = `sha256:c${"a".repeat(63)}`;
+  const prepareOutput = join(directory, "prepare-output");
   const prepareResult = await runWorkflowBlock(
     workflow,
     "Prepare verified Linux test and runtime images",
     directory,
     {
-      prefix: `node() { if [[ "$1" == frontend/scripts/e2e.mjs ]]; then target="\${2#--prepare=}"; printf 'Artifact %s ${digestOutput} (built)\\n' "$target"; elif [[ "$2" == --extract-artifact ]]; then printf '%s\\n' '${digestOutput}'; else command node "$@"; fi; }`,
+      outputFile: prepareOutput,
+      EXPECTED_ROOT: gitBashPath(resolve(root)),
+      prefix: `node() {
+        [[ "$PWD" == "$EXPECTED_ROOT" ]] || return 91
+        if [[ "$1" == frontend/scripts/e2e.mjs ]]; then
+          [[ "$#" -eq 2 && "$2" == --prepare=* ]] || return 92
+          target="\${2#--prepare=}"
+          case "$target" in
+            verify) printf 'Artifact verify ${verifyDigest} (built)\\n' ;;
+            runtime) printf 'Artifact runtime ${runtimeDigest} (built)\\n' ;;
+            *) return 93 ;;
+          esac
+          return 0
+        fi
+        [[ "$1" == frontend/scripts/e2e-diagnostics.mjs && "$2" == --extract-artifact && "$#" -eq 4 ]] || return 94
+        command node "$@"
+      }`,
     },
   );
   assert.equal(prepareResult.stderr, "");
   assert.equal(
-    await readFile(join(directory, "github-output"), "utf8"),
-    `verify=${digestOutput}\nruntime=${digestOutput}\n`,
+    await readFile(prepareOutput, "utf8"),
+    `verify=${verifyDigest}\nruntime=${runtimeDigest}\n`,
   );
   for (const target of ["verify", "runtime"])
     assert.deepEqual(
@@ -441,17 +808,70 @@ test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts"
       ),
       { state: "finished", exit: 0 },
     );
+  assert.doesNotMatch(
+    (await readdir(directory)).join("\n"),
+    /holotes-prepare\./,
+  );
 
-  const failedChild = `pwsh() { printf 'private child diagnostic' >&2; return 101; }; npm() { printf 'private child diagnostic' >&2; return 101; }`;
+  const badOutput = join(directory, "prepare-bad-output");
+  const badPrepare = await runWorkflowFailure(
+    workflow,
+    "Prepare verified Linux test and runtime images",
+    directory,
+    {
+      outputFile: badOutput,
+      EXPECTED_ROOT: gitBashPath(resolve(root)),
+      prefix: `node() {
+        [[ "$PWD" == "$EXPECTED_ROOT" ]] || return 91
+        if [[ "$1" == frontend/scripts/e2e.mjs ]]; then
+          [[ "$#" -eq 2 && "$2" == --prepare=verify ]] || return 92
+          printf 'Artifact verify ${verifyDigest} (built) trailing\\n'
+          return 0
+        fi
+        [[ "$1" == frontend/scripts/e2e-diagnostics.mjs && "$2" == --extract-artifact && "$#" -eq 4 ]] || return 94
+        command node "$@"
+      }`,
+    },
+  );
+  assert.equal(badPrepare.code, 1);
+  assert.doesNotMatch(badPrepare.stdout, /Artifact verify/);
+  assert.doesNotMatch(badPrepare.stderr, /Artifact verify/);
+  assert.match(badPrepare.stderr, /verify artifact record rejected/);
+  await assert.rejects(readFile(badOutput), { code: "ENOENT" });
+  assert.doesNotMatch(
+    (await readdir(directory)).join("\n"),
+    /holotes-prepare\./,
+  );
+
+  const failedChild = `
+    pwsh() {
+      [[ "$PWD" == "$EXPECTED_ROOT" ]] || return 91
+      [[ "$#" -eq 10 && "$1" == -NoLogo && "$2" == -NoProfile && "$3" == -File && "$4" == ./backend/infra/test-compose.ps1 && "$5" == -Context && "$6" == default && "$7" == -VerifyImage && "$8" == "$HOLOTES_CI_VERIFY_ID" && "$9" == -BackendImage && "\${10}" == "$HOLOTES_CI_RUNTIME_ID" ]] || return 92
+      printf 'PRIVATE_CANARY_4b9 stdout\\n'
+      printf 'PRIVATE_CANARY_4b9 stderr\\n' >&2
+      return 101
+    }
+    npm() {
+      [[ "$PWD" == "$EXPECTED_FRONTEND" ]] || return 93
+      [[ "$#" -eq 2 && "$1" == run && "$2" == test:compose && "$HOLOTES_E2E_BACKEND_IMAGE" == "$EXPECTED_RUNTIME" ]] || return 94
+      printf 'PRIVATE_CANARY_4b9 stdout\\n'
+      printf 'PRIVATE_CANARY_4b9 stderr\\n' >&2
+      return 101
+    }
+  `;
   for (const [step, stageName] of [
     ["PostgreSQL and Compose tests", "compose"],
     ["Playwright over isolated HTTPS", "e2e"],
   ]) {
     const failure = await runWorkflowFailure(workflow, step, directory, {
+      EXPECTED_ROOT: gitBashPath(resolve(root)),
+      EXPECTED_FRONTEND: gitBashPath(resolve(join(root, "frontend"))),
+      EXPECTED_RUNTIME: runtimeDigest,
       prefix: failedChild,
     });
     assert.equal(failure.code, 101);
-    assert.doesNotMatch(failure.stderr, /private child diagnostic/);
+    assert.doesNotMatch(failure.stdout, /PRIVATE_CANARY_4b9/);
+    assert.doesNotMatch(failure.stderr, /PRIVATE_CANARY_4b9/);
     assert.match(failure.stderr, /failed exit=101/);
     assert.deepEqual(
       JSON.parse(
@@ -462,6 +882,10 @@ test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts"
       ),
       { state: "finished", exit: 101 },
     );
+    assert.doesNotMatch(
+      (await readdir(directory)).join("\n"),
+      /holotes-(?:compose|e2e)\./,
+    );
   }
 
   const prepare = workflowRunBlock(
@@ -470,8 +894,18 @@ test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts"
   );
   assert.match(prepare, /printf '\{\"state\":\"started\"\}/);
   assert.match(prepare, /child_code=\$\?/);
-  assert.match(prepare, /Artifact/);
-  assert.match(prepare, /GITHUB_OUTPUT/);
+  assert.match(
+    prepare,
+    /node frontend\/scripts\/e2e\.mjs --prepare="\$target"/,
+  );
+  assert.match(
+    prepare,
+    /node frontend\/scripts\/e2e-diagnostics\.mjs --extract-artifact "\$private" "\$target"/,
+  );
+  assert.match(
+    prepare,
+    /printf '%s=%s\\n' "\$target" "\$image" >> "\$GITHUB_OUTPUT"/,
+  );
   assert.match(prepare, /rm -f -- "\$private"/);
   assert.match(prepare, /exit "\$extract_code"/);
 
@@ -488,22 +922,137 @@ test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts"
     workflow,
     "Validate and prepare safe diagnostics",
   );
-  await runWorkflowBlock(
+  assert.match(finalize, /--finalize/);
+  const finalizeStep = workflowStep(
     workflow,
     "Validate and prepare safe diagnostics",
-    directory,
   );
-  assert.match(finalize, /--finalize/);
-  const upload = workflow.slice(
-    workflow.indexOf("- name: Upload sanitized Linux integration diagnostics"),
+  assert.equal(workflowField(finalizeStep, "id"), "diagnostics");
+  assert.equal(workflowField(finalizeStep, "if"), "always()");
+
+  const failedFinalizeDir = await tempDir(t, "holotes-finalize-fail-");
+  const failedPublic = join(failedFinalizeDir, "holotes-public");
+  const failedStages = join(failedFinalizeDir, "holotes-stages");
+  await Promise.all([mkdir(failedPublic), mkdir(failedStages)]);
+  for (const [stageName, exit] of [
+    ["verify", 0],
+    ["runtime", 0],
+    ["compose", 101],
+    ["e2e", 101],
+  ])
+    await writeFile(
+      join(failedStages, `${stageName}.json`),
+      JSON.stringify({ state: "finished", exit }),
+    );
+  const failedOutput = join(failedFinalizeDir, "finalize-failed-output");
+  const finalizeFailure = await runWorkflowFailure(
+    workflow,
+    "Validate and prepare safe diagnostics",
+    failedFinalizeDir,
+    { outputFile: failedOutput },
   );
+  assert.equal(finalizeFailure.code, 1);
   assert.match(
-    upload,
-    /if: failure\(\) && steps\.diagnostics\.outputs\.ready == 'true'/,
+    finalizeFailure.stderr,
+    /diagnostics-finalization-failed exit=1/,
   );
-  for (const stageName of ["verify", "runtime", "compose", "e2e"])
-    assert.match(upload, new RegExp(`holotes-upload/${stageName}\\.json`));
-  assert.doesNotMatch(upload, /holotes-public|holotes-stages/);
+  assert.doesNotMatch(
+    finalizeFailure.stdout + finalizeFailure.stderr,
+    /ready=true/,
+  );
+  await assert.rejects(readFile(failedOutput), { code: "ENOENT" });
+
+  const successDir = await tempDir(t, "holotes-finalize-pass-");
+  const publicDir = join(successDir, "holotes-public");
+  const stagesDir = join(successDir, "holotes-stages");
+  await Promise.all([mkdir(publicDir), mkdir(stagesDir)]);
+  const validReports = new Map();
+  for (const [stageName, status, exit, phase] of [
+    ["verify", "passed", 0, "prepare"],
+    ["runtime", "passed", 0, "prepare"],
+    ["compose", "passed", 0, "foundation"],
+    ["e2e", "failed", 101, "preflight"],
+  ]) {
+    const value = diagnostic({
+      stage: stageName,
+      status,
+      phase,
+      primary: status === "passed" ? null : primary(),
+      process: {
+        outcome: status === "passed" ? "passed" : "failed",
+        code: exit,
+        signal: null,
+        durationMs: 1,
+        closed: true,
+        firstFailure: null,
+        interruption: null,
+      },
+    });
+    validReports.set(
+      stageName,
+      await writeDiagnostic(join(publicDir, `${stageName}.json`), value),
+    );
+    await writeFile(
+      join(stagesDir, `${stageName}.json`),
+      JSON.stringify({ state: "finished", exit }),
+    );
+  }
+  const successOutput = join(successDir, "finalize-success-output");
+  const finalizeSuccess = await runWorkflowBlock(
+    workflow,
+    "Validate and prepare safe diagnostics",
+    successDir,
+    { outputFile: successOutput },
+  );
+  assert.equal(finalizeSuccess.stdout, "");
+  assert.equal(
+    finalizeSuccess.stderr,
+    `${formatDiagnosticSummary(validReports.get("e2e"))}\n`,
+  );
+  assert.equal(await readFile(successOutput, "utf8"), "ready=true\n");
+  assert.deepEqual((await readdir(join(successDir, "holotes-upload"))).sort(), [
+    "compose.json",
+    "e2e.json",
+    "runtime.json",
+    "verify.json",
+  ]);
+  for (const [stageName, expected] of validReports)
+    assert.deepEqual(
+      JSON.parse(
+        await readFile(
+          join(successDir, "holotes-upload", `${stageName}.json`),
+          "utf8",
+        ),
+      ),
+      expected,
+    );
+
+  const uploadStep = workflowStep(
+    workflow,
+    "Upload sanitized Linux integration diagnostics",
+  );
+  assert.equal(
+    workflowField(uploadStep, "if"),
+    "failure() && steps.diagnostics.outputs.ready == 'true'",
+  );
+  assert.equal(workflowField(uploadStep, "uses"), "actions/upload-artifact@v7");
+  const pathStart = uploadStep.lines.findIndex((line) =>
+    /^          path: \|\s*$/.test(line),
+  );
+  assert.notEqual(pathStart, -1, "upload path list missing");
+  const paths = [];
+  for (const line of uploadStep.lines.slice(pathStart + 1)) {
+    if (!line) continue;
+    if (!/^            /.test(line)) break;
+    paths.push(line.slice(12));
+  }
+  assert.deepEqual(paths, [
+    "${{ runner.temp }}/holotes-upload/verify.json",
+    "${{ runner.temp }}/holotes-upload/runtime.json",
+    "${{ runner.temp }}/holotes-upload/compose.json",
+    "${{ runner.temp }}/holotes-upload/e2e.json",
+  ]);
+  assert.doesNotMatch(paths.join("\n"), /\*|holotes-public|holotes-stages/);
 });
 
 test("F1: frontend CI keeps the new diagnostic contract suite in the frontend job", async () => {
@@ -756,7 +1305,7 @@ test("A6: reporter sidecar stays within 1 MiB and marks truncation", async (t) =
   );
 });
 
-test("A3: discovery has no attempts and duplicate or malformed report IDs cannot be projected as pass", async (t) => {
+test("A3: reporter discovery and run contracts pass through the real runner validator", async (t) => {
   const directory = await tempDir(t);
   const reportPath = join(directory, "report.json");
   const prior = process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
@@ -767,13 +1316,157 @@ test("A3: discovery has no attempts and duplicate or malformed report IDs cannot
   );
   process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
   const reporter = new AcceptanceReporter();
+  const secondId = "case-fixture-02";
   const a = { tags: [`@case-${id}`, "@phase-functional"] };
-  reporter.onBegin({}, { allTests: () => [a] });
+  const b = { tags: [`@case-${secondId}`, "@phase-functional"] };
+  reporter.onBegin({}, { allTests: () => [a, b] });
   reporter.onEnd({ status: "passed" });
   const discovery = JSON.parse(await readFile(reportPath, "utf8"));
-  assert.deepEqual(discovery.tests[0].attempts, []);
+  assert.deepEqual(
+    discovery.tests.map((item) => item.attempts),
+    [[], []],
+  );
   assert.deepEqual(discovery.failureEvents, []);
   assert.equal(discovery.lastStarted, null);
+  const source = await readFile(
+    join(root, "frontend", "scripts", "e2e.mjs"),
+    "utf8",
+  );
+
+  const all = await exerciseRunnerBrowser({ source, report: discovery });
+  assert.equal(all.error, undefined);
+  assert.deepEqual(
+    Array.from(all.tests, (item) => item.id),
+    [id, secondId],
+  );
+  assert.equal(all.diagnostic.playwright.report.state, "valid");
+  assert.equal(all.diagnostic.playwright.report.executed, 0);
+  assert.equal(all.diagnostic.playwright.report.selected, null);
+  const filteredReport = {
+    ...discovery,
+    tests: discovery.tests.filter((item) => item.id === id),
+  };
+  const filtered = await exerciseRunnerBrowser({
+    source,
+    report: filteredReport,
+    expected: [id],
+  });
+  assert.equal(filtered.error, undefined);
+  assert.deepEqual(
+    Array.from(filtered.tests, (item) => item.id),
+    [id],
+  );
+  assert.equal(filtered.diagnostic.playwright.report.executed, 0);
+  assert.equal(filtered.diagnostic.playwright.report.unexecuted, 1);
+
+  const sameAsRun = await exerciseRunnerBrowser({
+    source,
+    report: discovery,
+    discovery: false,
+    expected: [id, secondId],
+  });
+  assert.match(sameAsRun.error.message, /report invalid-schema/);
+  assert.equal(sameAsRun.diagnostic.playwright.primary.kind, "report");
+  assert.equal(sameAsRun.diagnostic.playwright.process.code, 0);
+  assert.equal(sameAsRun.diagnostic.playwright.evidenceCode, "report-invalid");
+
+  const executedReport = structuredClone(discovery);
+  executedReport.tests[0].attempts = [
+    {
+      status: "passed",
+      executed: true,
+      retry: 0,
+      durationMs: 1,
+      failure: null,
+    },
+  ];
+  executedReport.tests[1].attempts = [
+    {
+      status: "passed",
+      executed: true,
+      retry: 0,
+      durationMs: 2,
+      failure: null,
+    },
+  ];
+  const executed = await exerciseRunnerBrowser({
+    source,
+    report: executedReport,
+    discovery: false,
+    expected: [id, secondId],
+  });
+  assert.equal(executed.error, undefined);
+  assert.equal(executed.diagnostic.results[id].executed, true);
+  assert.equal(executed.diagnostic.results[id].status, "passed");
+  assert.equal(executed.diagnostic.results[secondId].status, "passed");
+
+  const extraAttempt = structuredClone(discovery);
+  extraAttempt.tests[0].attempts = structuredClone(
+    executedReport.tests[0].attempts,
+  );
+  const malformed = [
+    extraAttempt,
+    {
+      ...structuredClone(discovery),
+      tests: [discovery.tests[0], discovery.tests[0]],
+    },
+    {
+      ...structuredClone(discovery),
+      tests: [{ ...discovery.tests[0], id: "BAD_ID" }, discovery.tests[1]],
+    },
+    {
+      ...structuredClone(discovery),
+      tests: [{ ...discovery.tests[0], phase: "unknown" }, discovery.tests[1]],
+    },
+    { ...structuredClone(discovery), globalErrors: [{ id: null }] },
+  ];
+  for (const report of malformed) {
+    const result = await exerciseRunnerBrowser({ source, report });
+    assert.match(result.error.message, /report invalid-schema/);
+    assert.equal(result.diagnostic.playwright.primary.kind, "report");
+    assert.equal(result.diagnostic.playwright.evidenceCode, "report-invalid");
+  }
+
+  const mismatch = await exerciseRunnerBrowser({
+    source,
+    report: discovery,
+    expected: [id, "case-missing"],
+  });
+  assert.match(mismatch.error.message, /report id-mismatch/);
+  assert.equal(mismatch.diagnostic.playwright.primary.kind, "report");
+  assert.equal(mismatch.diagnostic.playwright.report.state, "id-mismatch");
+
+  const failedEventReport = structuredClone(discovery);
+  failedEventReport.status = "failed";
+  failedEventReport.failureEvents = [
+    { id, kind: "assertion", status: "failed" },
+  ];
+  const eventPriority = await exerciseRunnerBrowser({
+    source,
+    report: failedEventReport,
+    expected: [id, secondId],
+  });
+  assert.equal(eventPriority.diagnostic.playwright.primary.kind, "assertion");
+
+  const processFailure = await exerciseRunnerBrowser({
+    source,
+    report: discovery,
+    outcome: "failed",
+  });
+  assert.match(
+    processFailure.error.message,
+    /did not pass all selected scenarios/,
+  );
+  assert.equal(processFailure.diagnostic.playwright.primary.kind, "process");
+  assert.equal(processFailure.diagnostic.playwright.primary.exit, 101);
+
+  const timeout = await exerciseRunnerBrowser({
+    source,
+    report: { status: "passed" },
+    outcome: "timeout",
+  });
+  assert.equal(timeout.diagnostic.playwright.primary.kind, "timeout");
+  assert.equal(timeout.diagnostic.playwright.primary.code, "timeout");
 });
 
 test("A2: actual process runner retains child exit, signal, output limit and cancellation", async () => {
