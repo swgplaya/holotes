@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 
-import { appendFileSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  closeSync,
+  openSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
+import { projectFailure } from "./e2e-diagnostics.mjs";
 
 /** @import {TestCase,TestResult,TestStep,FullConfig,Suite,FullResult} from "@playwright/test/reporter" */
 export default class AcceptanceReporter {
   /** @type {Array<{id:string|null,phase:string|null,test:TestCase}>} */
   tests = [];
+  globalErrors = [];
+  failureEvents = [];
+  failureSequence = 0;
+  lastStarted = null;
+  sidecar = null;
+  sidecarFd = null;
   /** @param {TestCase} test @param {TestResult|undefined} result @param {object} event */
   record(test, result, event) {
     const path = process.env.HOLOTES_E2E_X1_EVENTS;
@@ -132,6 +145,31 @@ export default class AcceptanceReporter {
 
   /** @param {TestCase} test @param {TestResult} result */
   onTestEnd(test, result) {
+    const entry = this.tests.find((item) => item.test === test);
+    if (entry) {
+      const failure =
+        result.status === "passed" || result.status === "skipped"
+          ? null
+          : projectFailure({ id: entry.id, result, test });
+      const attempt = {
+        status: result.status,
+        executed: result.workerIndex >= 0 && result.status !== "skipped",
+        retry: result.retry,
+        durationMs: result.duration,
+        failure,
+      };
+      (entry.attempts ??= []).push(attempt);
+      if (failure) {
+        const event = {
+          sequence: ++this.failureSequence,
+          id: entry.id,
+          ...failure,
+        };
+        if (this.failureEvents.length < 32) this.failureEvents.push(event);
+        else this.markSidecarTruncated();
+        this.appendSidecar({ event: "end", ...attempt, id: entry.id });
+      }
+    }
     if (
       !process.env.HOLOTES_E2E_X1_EVENTS ||
       result.workerIndex < 0 ||
@@ -175,8 +213,69 @@ export default class AcceptanceReporter {
         id: cases.length === 1 ? cases[0].slice(6) : null,
         phase: phases.length === 1 ? phases[0].slice(7) : null,
         test,
+        attempts: [],
       };
     });
+    const path = process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS;
+    if (path) {
+      this.sidecar = path;
+      try {
+        this.sidecarFd = openSync(path, "wx", 0o600);
+      } catch {
+        this.collectionFailed = true;
+        this.sidecar = null;
+      }
+    }
+  }
+
+  /** @param {object} event */
+  appendSidecar(event) {
+    if (!this.sidecar || this.sidecarTruncated) return;
+    const line = JSON.stringify(event) + "\n";
+    if ((this.sidecarBytes ?? 0) + Buffer.byteLength(line) > 1024 * 1024) {
+      this.markSidecarTruncated();
+      return;
+    }
+    try {
+      writeSync(this.sidecarFd, line);
+      this.sidecarBytes = (this.sidecarBytes ?? 0) + Buffer.byteLength(line);
+    } catch {
+      this.collectionFailed = true;
+    }
+  }
+
+  /** @param {TestCase} test @param {TestResult} result */
+  onTestBegin(test, result) {
+    const entry = this.tests.find((item) => item.test === test);
+    if (!entry) return;
+    this.lastStarted = entry.id;
+    this.appendSidecar({ event: "start", id: entry.id, retry: result.retry });
+  }
+
+  /** @param {import('@playwright/test/reporter').TestError} error */
+  onError(error) {
+    const failure = projectFailure({ global: true, result: error });
+    if (this.globalErrors.length < 33) this.globalErrors.push(failure);
+    else this.markSidecarTruncated();
+    if (this.failureEvents.length < 33)
+      this.failureEvents.push({ sequence: ++this.failureSequence, ...failure });
+    else this.markSidecarTruncated();
+    this.appendSidecar({ event: "global", failure });
+  }
+
+  markSidecarTruncated() {
+    if (this.sidecarTruncated) return;
+    this.sidecarTruncated = true;
+    if (!this.sidecar) return;
+    const marker = '{"event":"truncated"}\n';
+    if ((this.sidecarBytes ?? 0) + Buffer.byteLength(marker) > 1024 * 1024)
+      return;
+    try {
+      writeSync(this.sidecarFd, marker);
+      this.sidecarBytes = (this.sidecarBytes ?? 0) + Buffer.byteLength(marker);
+    } catch {
+      this.collectionFailed = true;
+    }
   }
 
   /** @param {FullResult} result */
@@ -185,21 +284,37 @@ export default class AcceptanceReporter {
     const tests = (this.tests ?? []).map(({ id, phase, test }) => ({
       id,
       phase,
-      attempts: test.results.map(({ status, workerIndex }) => ({
+      attempts: (
+        this.tests.find((entry) => entry.test === test)?.attempts ?? []
+      ).map(({ status, executed, retry, durationMs, failure }) => ({
         status,
-        executed: workerIndex >= 0 && status !== "skipped",
+        executed,
+        retry,
+        durationMs,
+        failure,
       })),
     }));
     const path = process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
     if (!path) throw new Error("Missing Playwright report path");
-    writeFileSync(
-      path,
-      JSON.stringify({
-        status: result.status,
-        tests,
-        collectionFailed: this.collectionFailed,
-      }) + "\n",
-      { flag: "wx", mode: 0o600 },
-    );
+    try {
+      writeFileSync(
+        path,
+        JSON.stringify({
+          status: result.status,
+          tests,
+          globalErrors: this.globalErrors,
+          failureEvents: this.failureEvents.slice(0, 33),
+          lastStarted: this.lastStarted,
+          collectionFailed: this.collectionFailed,
+          sidecarTruncated: this.sidecarTruncated === true,
+        }) + "\n",
+        { flag: "wx", mode: 0o600 },
+      );
+    } finally {
+      if (this.sidecarFd !== null) {
+        closeSync(this.sidecarFd);
+        this.sidecarFd = null;
+      }
+    }
   }
 }

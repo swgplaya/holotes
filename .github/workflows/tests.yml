@@ -55,6 +55,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
+      - run: node --test scripts/e2e-diagnostics.test.mjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run format:check
@@ -70,23 +71,72 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: frontend/package-lock.json
+      - name: Create private diagnostics channel
+        shell: bash
+        run: |
+          path="$RUNNER_TEMP/holotes-public"
+          if [[ -e "$path" || -L "$path" ]]; then
+            printf 'diagnostics-write-failed\n' >&2
+            exit 1
+          fi
+          mkdir -m 700 -- "$path"
+          mkdir -m 700 -- "$RUNNER_TEMP/holotes-stages"
+          upload="$RUNNER_TEMP/holotes-upload"
+          if [[ -e "$upload" || -L "$upload" ]]; then
+            printf 'diagnostics-write-failed\n' >&2
+            exit 1
+          fi
       - run: docker build --target msrv -f backend/Dockerfile .
       - name: Prepare verified Linux test and runtime images
         id: artifacts
         shell: bash
         run: |
+          set -u
           for target in verify runtime; do
-            node frontend/scripts/e2e.mjs --prepare="$target" | tee "$RUNNER_TEMP/holotes-$target.log"
-            image=$(awk -v target="$target" '$1 == "Artifact" && $2 == target {print $3}' "$RUNNER_TEMP/holotes-$target.log")
-            [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]]
-            echo "$target=$image" >> "$GITHUB_OUTPUT"
+            printf '{"state":"started"}\n' > "$RUNNER_TEMP/holotes-stages/$target.json"
+            private=$(mktemp "$RUNNER_TEMP/holotes-prepare.XXXXXX") || { printf 'prepare diagnostics capture failed\n' >&2; exit 1; }
+            if node frontend/scripts/e2e.mjs --prepare="$target" >"$private" 2>&1; then
+              child_code=0
+            else
+              child_code=$?
+            fi
+            printf '{"state":"finished","exit":%s}\n' "$child_code" > "$RUNNER_TEMP/holotes-stages/$target.json"
+            if (( child_code != 0 )); then
+              rm -f -- "$private" || true
+              printf '%s prepare failed exit=%s\n' "$target" "$child_code" >&2
+              exit "$child_code"
+            fi
+            if image=$(node frontend/scripts/e2e-diagnostics.mjs --extract-artifact "$private" "$target"); then
+              :
+            else
+              extract_code=$?
+              rm -f -- "$private" || true
+              printf '%s artifact record rejected\n' "$target" >&2
+              exit "$extract_code"
+            fi
+            rm -f -- "$private" || true
+            [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || { printf '%s artifact digest rejected\n' "$target" >&2; exit 1; }
+            printf '%s=%s\n' "$target" "$image" >> "$GITHUB_OUTPUT"
           done
       - name: PostgreSQL and Compose tests
-        shell: pwsh
+        shell: bash
         env:
           HOLOTES_CI_VERIFY_ID: ${{ steps.artifacts.outputs.verify }}
           HOLOTES_CI_RUNTIME_ID: ${{ steps.artifacts.outputs.runtime }}
-        run: ./backend/infra/test-compose.ps1 -Context default -VerifyImage $env:HOLOTES_CI_VERIFY_ID -BackendImage $env:HOLOTES_CI_RUNTIME_ID
+        run: |
+          printf '{"state":"started"}\n' > "$RUNNER_TEMP/holotes-stages/compose.json"
+          private=$(mktemp "$RUNNER_TEMP/holotes-compose.XXXXXX") || { printf 'compose diagnostics capture failed\n' >&2; exit 1; }
+          if pwsh -NoLogo -NoProfile -File ./backend/infra/test-compose.ps1 -Context default -VerifyImage "$HOLOTES_CI_VERIFY_ID" -BackendImage "$HOLOTES_CI_RUNTIME_ID" >"$private" 2>&1; then
+            child_code=0
+          else
+            child_code=$?
+          fi
+          rm -f -- "$private" || true
+          printf '{"state":"finished","exit":%s}\n' "$child_code" > "$RUNNER_TEMP/holotes-stages/compose.json"
+          if (( child_code != 0 )); then
+            printf 'compose runner failed exit=%s\n' "$child_code" >&2
+            exit "$child_code"
+          fi
       - working-directory: frontend
         run: npm ci
       - working-directory: frontend
@@ -97,22 +147,39 @@ jobs:
         env:
           HOLOTES_E2E_BACKEND_IMAGE: ${{ steps.artifacts.outputs.runtime }}
         run: |
-          output="$RUNNER_TEMP/holotes-playwright.log"
-          if npm run test:compose 2>&1 | tee "$output"; then
-            exit 0
+          printf '{"state":"started"}\n' > "$RUNNER_TEMP/holotes-stages/e2e.json"
+          private=$(mktemp "$RUNNER_TEMP/holotes-e2e.XXXXXX") || { printf 'e2e diagnostics capture failed\n' >&2; exit 1; }
+          if npm run test:compose >"$private" 2>&1; then
+            child_code=0
+          else
+            child_code=$?
           fi
-          # Playwright annotates failed assertions. Report failures before
-          # the runner starts (Compose, readiness, or CLI bootstrap) too.
-          detail=$(sed -nE 's/^(Error: (The disposable HTTPS stand is not ready|CLI bootstrap did not complete securely|Repeated CLI initialization was not rejected|Migration ledger mismatch)).*/\1/p' "$output" | tail -1)
-          if [[ -n "$detail" ]]; then
-            printf '::error title=Isolated HTTPS setup::%s\n' "$detail"
+          rm -f -- "$private" || true
+          printf '{"state":"finished","exit":%s}\n' "$child_code" > "$RUNNER_TEMP/holotes-stages/e2e.json"
+          if (( child_code != 0 )); then
+            printf 'e2e runner failed exit=%s\n' "$child_code" >&2
+            exit "$child_code"
           fi
-          exit 1
+      - name: Validate and prepare safe diagnostics
+        id: diagnostics
+        if: always()
+        shell: bash
+        run: |
+          if node frontend/scripts/e2e-diagnostics.mjs --finalize "$RUNNER_TEMP/holotes-public" "$RUNNER_TEMP/holotes-upload" "$RUNNER_TEMP/holotes-stages"; then
+            printf 'ready=true\n' >> "$GITHUB_OUTPUT"
+          else
+            code=$?
+            printf 'diagnostics-finalization-failed exit=%s\n' "$code" >&2
+            exit "$code"
+          fi
       - name: Upload sanitized Linux integration diagnostics
-        if: failure()
+        if: failure() && steps.diagnostics.outputs.ready == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: linux-integration-diagnostics
-          path: backend/.test-data/holotes-check-*/cargo-*.log
-          if-no-files-found: ignore
-          include-hidden-files: true
+          path: |
+            ${{ runner.temp }}/holotes-upload/verify.json
+            ${{ runner.temp }}/holotes-upload/runtime.json
+            ${{ runner.temp }}/holotes-upload/compose.json
+            ${{ runner.temp }}/holotes-upload/e2e.json
+          if-no-files-found: warn

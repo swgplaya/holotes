@@ -831,14 +831,32 @@ async function lifecycleStand(
     },
     (file) => {
       // Keep the runner's finally and process exit in the same scope as cleanupScenario.
-      const finalBlock = file.statements.at(-2).finallyBlock;
-      const exit = file.statements.at(-1);
+      const finalizers = file.statements.filter(
+        (node) =>
+          ts.isTryStatement(node) &&
+          node.finallyBlock?.getText().includes("diagnostic.cleanup") &&
+          node.finallyBlock.getText().includes("reportName") &&
+          node.finallyBlock.getText().includes("savePublicDiagnostic"),
+      );
+      assert.equal(finalizers.length, 1);
+      const finalizer = finalizers[0];
+      const finalizerIndex = file.statements.indexOf(finalizer);
+      const finalBlock = finalizer.finallyBlock;
+      const exit = file.statements[finalizerIndex + 1];
+      assert.ok(finalBlock);
+      assert.ok(ts.isIfStatement(exit));
+      assert.match(exit.expression.getText(), /failure\s*!==\s*undefined/);
+      assert.match(exit.thenStatement.getText(), /process\.exitCode/);
       return `async () => {
         await startControl();
         const finalize = async (process, writeFile, removeProject) => {
           const console = { log() {}, error() {} };
           const standAttempted = true, secondaryErrors = [], temporaryImages = new Map();
           const outputDirectory = "synthetic";
+          let finalCleanupErrors = [];
+          const savePublicDiagnostic = async () => {};
+          const extended = false, x1 = false, reportName = "acceptance.json";
+          const checkpoint = () => {};
           let selection, pendingRuleJobProbe, ruleJobProbeCleanupError;
           ${finalBlock.getText()}
           ${exit.getText()}
@@ -1809,6 +1827,7 @@ test("R3.LC.3: phase failure interrupts the browser and cleanup retains the prim
     "stage",
     "controlErrors",
     "describeError",
+    "diagnostic",
     `return async (phases, workload, controlBudgetMs) => {
       ${parent.getText()}
       ${loop.getText()}
@@ -1835,6 +1854,7 @@ test("R3.LC.3: phase failure interrupts the browser and cleanup retains the prim
     stage,
     [],
     (error) => ({ message: error.message }),
+    {},
   );
   const phases = {
     functional: ["banking-statement", "c2-close"],

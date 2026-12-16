@@ -5,6 +5,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import {
   appendFile,
   chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -21,6 +22,11 @@ import { isIP } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
+import {
+  formatDiagnosticSummary,
+  projectDiagnostic,
+  writeDiagnostic,
+} from "./e2e-diagnostics.mjs";
 import {
   childEnvironment,
   imageIdPattern,
@@ -198,6 +204,65 @@ try {
     }) + "\n",
     { flag: "wx", mode: 0o600 },
   );
+  const stageName = process.argv.some(
+    (arg) => arg === "--prepare=verify" || arg === "--verify-artifact=verify",
+  )
+    ? "verify"
+    : process.argv.some(
+          (arg) =>
+            arg === "--prepare=runtime" || arg === "--verify-artifact=runtime",
+        )
+      ? "runtime"
+      : "e2e";
+  try {
+    const value = projectDiagnostic({
+      schema: 1,
+      stage: stageName,
+      status: "failed",
+      phase: "preflight",
+      process: null,
+      report: null,
+      primary: {
+        kind: "selection",
+        id: null,
+        retry: null,
+        status: null,
+        matcher: null,
+        file: null,
+        line: null,
+        column: null,
+        source: null,
+        operation: null,
+        service: null,
+        exit: null,
+        code: null,
+        sqlState: null,
+        health: null,
+        oomKilled: null,
+        expectedStatus: null,
+        actualStatus: null,
+        test: null,
+      },
+      secondary: [],
+      cleanup: {
+        status: "not-run",
+        confirmed: false,
+        remaining: null,
+        unknownOperations: 0,
+        errors: [],
+      },
+      evidence: { complete: true, truncated: false },
+      runId: runName.slice(-12),
+    });
+    const target =
+      process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_TEMP
+        ? join(process.env.RUNNER_TEMP, "holotes-public", `${stageName}.json`)
+        : join(outputDirectory, "diagnostics-v1.json");
+    await writeDiagnostic(target, value);
+    console.error(formatDiagnosticSummary(value));
+  } catch {
+    console.error("diagnostics-write-failed");
+  }
   throw error;
 }
 const docker = plan.docker;
@@ -214,7 +279,209 @@ const diagnostic = {
   requestedPhase: plan.selector === "phase" ? plan.value : undefined,
   upgrade: plan.mode === "upgrade" ? "skipped" : undefined,
   checks: {},
+  currentPhase: "preflight",
 };
+let finalCleanupErrors = [];
+const publicDiagnosticName = () => {
+  const stageName = plan.prepare ?? plan.verifyArtifact;
+  return ["verify", "runtime"].includes(stageName) ? stageName : "e2e";
+};
+async function savePublicDiagnostic() {
+  const stageName = publicDiagnosticName();
+  const reportData = diagnostic.playwright?.report;
+  const processData = diagnostic.playwright?.process ?? null;
+  const state =
+    reportData?.state ?? (stageName === "e2e" ? "not-applicable" : null);
+  const report = reportData
+    ? {
+        state,
+        status: reportData.status,
+        selected: reportData.selected,
+        executed: reportData.executed,
+        passed: reportData.passed,
+        failed: reportData.failed,
+        skipped: reportData.skipped,
+        unexecuted: reportData.unexecuted,
+        unexecutedIds: reportData.unexecutedIds,
+        lastStarted: reportData.lastStarted,
+        extra: reportData.extra,
+        failures: reportData.failures,
+      }
+    : null;
+  const primary =
+    diagnostic.playwright?.primary ??
+    (failure === undefined
+      ? null
+      : {
+          kind:
+            diagnostic.playwright?.process?.outcome === "timeout"
+              ? "timeout"
+              : "unknown",
+          id: null,
+          retry: null,
+          status: null,
+          matcher: null,
+          file: null,
+          line: null,
+          column: null,
+          source: null,
+          operation: null,
+          service: null,
+          exit: Number.isInteger(diagnostic.playwright?.process?.code)
+            ? diagnostic.playwright.process.code
+            : null,
+          code: ["output-limit", "timeout", "spawn-error"].includes(
+            diagnostic.playwright?.process?.outcome,
+          )
+            ? diagnostic.playwright.process.outcome
+            : "unknown",
+          sqlState: null,
+          health: null,
+          oomKilled: null,
+          expectedStatus: null,
+          actualStatus: null,
+          test: null,
+        });
+  const cleanupConfirmed =
+    diagnostic.cleanup === "passed" &&
+    finalCleanupErrors.length === 0 &&
+    ownership.unresolved().length === 0;
+  const cleanupInventory = diagnostic.ownership?.inventory;
+  const remaining =
+    cleanupInventory &&
+    ["containers", "networks", "volumes"].every((key) =>
+      Array.isArray(cleanupInventory[key]?.resources),
+    )
+      ? {
+          containers: cleanupInventory.containers.resources.length,
+          networks: cleanupInventory.networks.resources.length,
+          volumes: cleanupInventory.volumes.resources.length,
+          images: temporaryImages.size,
+        }
+      : null;
+  const cleanupCodes = [];
+  if (ownership.unresolved().length) cleanupCodes.push("late-operation");
+  if (!remaining) cleanupCodes.push("inventory-unknown");
+  if (finalCleanupErrors.length && !cleanupCodes.length)
+    cleanupCodes.push("docker-error");
+  const input = {
+    schema: 1,
+    stage: stageName,
+    status:
+      failure === undefined && diagnostic.status === "passed"
+        ? "passed"
+        : failure === undefined
+          ? "incomplete"
+          : "failed",
+    phase: [
+      "engine",
+      "artifact",
+      "db-start",
+      "migration",
+      "ledger",
+      "isolation",
+      "foundation",
+      "health",
+      "roles",
+      "persistence",
+      "sigterm",
+      "tls-positive",
+      "tls-negative",
+      "preflight",
+      "startup",
+      "readiness",
+      "certificate",
+      "setup",
+      "bootstrap",
+      "auth-prep",
+      "template",
+      "control",
+      "functional",
+      "finish",
+      "cleanup",
+    ].includes(
+      diagnostic.failurePhase ??
+        diagnostic.playwright?.phase ??
+        diagnostic.currentPhase,
+    )
+      ? (diagnostic.failurePhase ??
+        diagnostic.playwright?.phase ??
+        diagnostic.currentPhase)
+      : "unknown",
+    process: processData,
+    report,
+    primary,
+    secondary: diagnostic.playwright?.secondary ?? [],
+    cleanup: {
+      status:
+        diagnostic.cleanup === "passed"
+          ? "passed"
+          : diagnostic.cleanup === "failed"
+            ? "failed"
+            : !standAttempted
+              ? "not-run"
+              : "unknown",
+      confirmed: cleanupConfirmed,
+      remaining,
+      unknownOperations: ownership.unresolved().length,
+      errors: cleanupCodes,
+    },
+    evidence: {
+      complete:
+        failure === undefined
+          ? diagnostic.collectionFailed !== true &&
+            diagnostic.playwright?.truncated !== true
+          : diagnostic.playwright?.evidenceComplete === true &&
+            diagnostic.collectionFailed !== true,
+      truncated: diagnostic.playwright?.truncated === true,
+      ...(diagnostic.playwright?.evidenceCode
+        ? { code: diagnostic.playwright.evidenceCode }
+        : diagnostic.collectionFailed ||
+            (failure !== undefined && !diagnostic.playwright)
+          ? { code: "diagnostics-incomplete" }
+          : {}),
+    },
+    runId: id.match(/[a-f0-9]{12}$/)?.[0],
+    commit: process.env.GITHUB_SHA,
+    sourceSetId: diagnostic.sourceSetId,
+    images: {
+      runtime:
+        runtimeImage ??
+        (plan.prepare === "runtime"
+          ? (resolvedArtifacts?.runtime?.id ?? null)
+          : null),
+      web: webImage ?? null,
+      verify:
+        plan.prepare === "verify" || plan.verifyArtifact === "verify"
+          ? (resolvedArtifacts?.verify?.id ?? null)
+          : null,
+    },
+    versions: {
+      node: process.version,
+      playwright: diagnostic.checks?.playwright ?? null,
+      os: process.platform,
+      arch: process.arch,
+    },
+  };
+  const target =
+    process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_TEMP
+      ? join(process.env.RUNNER_TEMP, "holotes-public", `${stageName}.json`)
+      : join(outputDirectory, "diagnostics-v1.json");
+  try {
+    const projected = projectDiagnostic(input);
+    await writeDiagnostic(target, projected);
+    const summary = formatDiagnosticSummary(projected);
+    if (summary) console.error(summary);
+  } catch {
+    diagnostic.diagnosticsWriteFailed = true;
+    console.error("diagnostics-write-failed");
+    if (failure === undefined) {
+      failure = new Error("diagnostics-write-failed");
+      diagnostic.status = "failed";
+      diagnostic.exitCode = 1;
+    }
+  }
+}
 const secondaryErrors = [];
 let engine;
 let sqlEngine;
@@ -829,6 +1096,13 @@ async function initialize(database, image, parent) {
   }
 }
 async function browser(discovery, phase, expected, parent = main) {
+  diagnostic.currentPhase = discovery
+    ? "preflight"
+    : phase === "functional"
+      ? "functional"
+      : ["setup", "auth-prep", "template", "control", "finish"].includes(phase)
+        ? phase
+        : "functional";
   if (extended && !discovery) {
     const ready = diagnostic.readiness.at(-1);
     // prepareTemplate has stopped the server. Each clone is checked in waitReady.
@@ -845,6 +1119,7 @@ async function browser(discovery, phase, expected, parent = main) {
     outputDirectory,
     `playwright-${discovery ? "list" : "run"}-${phase}.json`,
   );
+  const eventsPath = `${reportPath}.events.jsonl`;
   const grep = expected?.map((id) => `(?:^|\\s)@case-${id}(?=\\s|$)`).join("|");
   const command = [
     process.platform === "linux" && !discovery
@@ -861,6 +1136,7 @@ async function browser(discovery, phase, expected, parent = main) {
       ...env,
       ...launcherEnvironment(),
       HOLOTES_E2E_PLAYWRIGHT_REPORT: reportPath,
+      ...(!discovery ? { HOLOTES_E2E_DIAGNOSTICS_EVENTS: eventsPath } : {}),
       ...(x1 && !discovery ? { HOLOTES_E2E_X1_EVENTS: eventFile } : {}),
       ...(extended &&
       !discovery &&
@@ -907,21 +1183,459 @@ async function browser(discovery, phase, expected, parent = main) {
     `Playwright ${discovery ? "list" : "run"} ${phase}`,
   );
   const code = result.code;
-  const report = await readFile(reportPath, "utf8").then(
-    JSON.parse,
-    () => undefined,
-  );
+  const processSummary = {
+    outcome: [
+      "passed",
+      "failed",
+      "timeout",
+      "output-limit",
+      "process-error",
+      "termination-unconfirmed",
+    ].includes(result.outcome)
+      ? result.outcome
+      : result.outcome === "cancelled"
+        ? "interrupted"
+        : result.signal
+          ? "signaled"
+          : "unknown",
+    code:
+      !result.signal &&
+      Number.isSafeInteger(code) &&
+      code >= 0 &&
+      code <= 2147483647
+        ? code
+        : null,
+    signal: [
+      "SIGTERM",
+      "SIGKILL",
+      "SIGINT",
+      "SIGHUP",
+      "SIGQUIT",
+      "SIGABRT",
+      "SIGSEGV",
+    ].includes(result.signal)
+      ? result.signal
+      : result.signal
+        ? "unknown"
+        : null,
+    durationMs: Number.isSafeInteger(result.durationMs)
+      ? Math.min(86400000, Math.max(0, result.durationMs))
+      : 0,
+    closed: result.closed === true,
+    firstFailure: [
+      "timeout",
+      "output-limit",
+      "process-error",
+      "termination-unconfirmed",
+    ].includes(result.outcome)
+      ? result.outcome === "timeout"
+        ? "timeout"
+        : "process"
+      : result.firstFailure
+        ? "process"
+        : result.signal
+          ? "process"
+          : null,
+    interruption:
+      result.outcome === "timeout"
+        ? "timeout"
+        : result.outcome === "output-limit"
+          ? "output-limit"
+          : result.outcome === "cancelled"
+            ? "cancelled"
+            : result.signal
+              ? "signal"
+              : null,
+  };
+  let report;
+  let reportState = "valid";
+  try {
+    const raw = await readFile(reportPath, "utf8");
+    try {
+      report = JSON.parse(raw);
+    } catch {
+      reportState = "invalid-json";
+    }
+    if (
+      reportState === "valid" &&
+      (!report ||
+        !Array.isArray(report.tests) ||
+        !Array.isArray(report.failureEvents) ||
+        !Array.isArray(report.globalErrors) ||
+        !["passed", "failed", "timedout", "interrupted", "unknown"].includes(
+          report.status,
+        ))
+    )
+      reportState = "invalid-schema";
+  } catch (error) {
+    reportState = error?.code === "ENOENT" ? "missing" : "unreadable";
+  }
   if (
-    !report ||
-    (expected &&
-      JSON.stringify(report.tests.map((test) => test.id).sort()) !==
-        JSON.stringify([...expected].sort()))
+    reportState === "valid" &&
+    expected &&
+    JSON.stringify(report.tests.map((test) => test.id).sort()) !==
+      JSON.stringify([...expected].sort())
   )
-    throw result.outcome === "passed"
-      ? new Error(
-          `Playwright ${phase} did not report the expected scenario IDs`,
+    reportState = "id-mismatch";
+  if (reportState === "valid") {
+    const shapeOkay = report.tests.every(
+      (test) =>
+        test &&
+        typeof test.id === "string" &&
+        /^[a-z0-9][a-z0-9_-]{0,95}$/.test(test.id) &&
+        [
+          "functional",
+          "setup",
+          "auth-prep",
+          "import",
+          "rules",
+          "clear",
+          "baseline",
+        ].includes(test.phase) &&
+        Array.isArray(test.attempts) &&
+        test.attempts.every(
+          (attempt) =>
+            attempt &&
+            ["passed", "failed", "timedOut", "skipped", "interrupted"].includes(
+              attempt.status,
+            ) &&
+            typeof attempt.executed === "boolean" &&
+            Number.isInteger(attempt.retry) &&
+            attempt.retry >= 0 &&
+            attempt.retry <= 20 &&
+            Number.isSafeInteger(attempt.durationMs) &&
+            attempt.durationMs >= 0 &&
+            (attempt.failure === null ||
+              (attempt.failure &&
+                [
+                  "assertion",
+                  "timeout",
+                  "fixture",
+                  "hook",
+                  "worker",
+                  "global",
+                  "browser-launch",
+                  "process",
+                  "report",
+                  "selection",
+                  "cargo",
+                  "postgres",
+                  "compose",
+                  "readiness",
+                  "tls",
+                  "cleanup",
+                  "unknown",
+                ].includes(attempt.failure.kind))),
+        ),
+    );
+    const knownFailureIds = report.failureEvents.every(
+      (item) => item && (item.id === null || expected?.includes(item.id)),
+    );
+    const uniqueIds = new Set(report.tests.map((test) => test?.id));
+    if (
+      !shapeOkay ||
+      uniqueIds.size !== report.tests.length ||
+      !knownFailureIds ||
+      report.globalErrors.some((item) => !item || item.id !== null) ||
+      (report.status === "passed" && report.globalErrors.length > 0) ||
+      (report.status === "passed" &&
+        report.tests.some((test) => test.attempts.at(-1)?.status !== "passed"))
+    )
+      reportState = "invalid-schema";
+  }
+  const actualReportIds = Array.isArray(report?.tests)
+    ? report.tests
+        .map((test) => test?.id)
+        .filter(
+          (value) =>
+            typeof value === "string" &&
+            /^[a-z0-9][a-z0-9_-]{0,95}$/.test(value),
         )
-      : commandError(result);
+    : [];
+  const knownMissingIds = expected
+    ? expected.filter((id) => !actualReportIds.includes(id))
+    : [];
+  const extraReportCount = expected
+    ? actualReportIds.filter((id) => !expected.includes(id)).length
+    : 0;
+  let lastStartedId =
+    typeof report?.lastStarted === "string" &&
+    expected?.includes(report.lastStarted)
+      ? report.lastStarted
+      : null;
+  const reportValid = reportState === "valid";
+  let sidecarIncomplete = false;
+  let sidecarTruncated = false;
+  let sidecarEvents = [];
+  let sidecarLastStarted = null;
+  if (!reportValid) {
+    try {
+      const info = await lstat(eventsPath);
+      if (!info.isFile() || info.isSymbolicLink() || info.size > 1024 * 1024) {
+        sidecarIncomplete = true;
+        sidecarTruncated = info.size > 1024 * 1024;
+      } else {
+        const content = await readFile(eventsPath, "utf8");
+        const lines = content.split("\n");
+        if (lines.at(-1) !== "") sidecarIncomplete = true;
+        for (const line of lines.slice(0, -1)) {
+          if (!line) continue;
+          try {
+            const event = JSON.parse(line);
+            if (event.event === "truncated") {
+              sidecarIncomplete = true;
+              sidecarTruncated = true;
+            } else if (
+              event.event === "start" &&
+              typeof event.id === "string" &&
+              expected?.includes(event.id)
+            )
+              sidecarLastStarted = event.id;
+            else if (
+              event.event === "end" &&
+              event.failure &&
+              (event.id === null || expected?.includes(event.id))
+            )
+              sidecarEvents.push({ ...event.failure, id: event.id });
+            else if (event.event === "global" && event.failure?.id === null)
+              sidecarEvents.push(event.failure);
+          } catch {
+            sidecarIncomplete = true;
+          }
+        }
+      }
+    } catch (error) {
+      if (error?.code !== "ENOENT") sidecarIncomplete = true;
+    }
+  }
+  lastStartedId ??= sidecarLastStarted;
+  if (!reportValid) report = undefined;
+  const attempts =
+    report?.tests?.flatMap((test) =>
+      Array.isArray(test.attempts) ? test.attempts : [],
+    ) ?? [];
+  const testsWithAttempts = report?.tests ?? [];
+  const finalAttempts = testsWithAttempts
+    .map((test) => test.attempts.at(-1))
+    .filter(Boolean);
+  const failureEvents = report?.failureEvents ?? sidecarEvents;
+  const asPrimary = (event) =>
+    event
+      ? {
+          kind: event.kind,
+          id: event.id ?? null,
+          retry: event.retry ?? null,
+          status: event.status ?? null,
+          matcher: event.matcher ?? null,
+          file: event.file ?? null,
+          line: event.line ?? null,
+          column: event.column ?? null,
+          source: event.source ?? null,
+          operation: null,
+          service: null,
+          exit: null,
+          code: null,
+          sqlState: null,
+          health: null,
+          oomKilled: null,
+          expectedStatus: null,
+          actualStatus: null,
+          test: null,
+        }
+      : null;
+  const reportProjection = {
+    state: reportState,
+    status: report?.status ?? null,
+    selected: expected?.length ?? null,
+    executed: testsWithAttempts.filter((test) =>
+      test.attempts.some((attempt) => attempt.executed),
+    ).length,
+    passed: finalAttempts.filter(
+      (attempt) => attempt.status === "passed" && attempt.executed,
+    ).length,
+    failed: finalAttempts.filter((attempt) =>
+      ["failed", "timedOut", "interrupted"].includes(attempt.status),
+    ).length,
+    skipped: finalAttempts.filter((attempt) => attempt.status === "skipped")
+      .length,
+    unexecuted: expected
+      ? Math.max(
+          knownMissingIds.length,
+          expected.filter(
+            (id) =>
+              !report?.tests?.some(
+                (test) =>
+                  test.id === id && test.attempts.some((a) => a.executed),
+              ),
+          ).length,
+        )
+      : null,
+    unexecutedIds: expected
+      ? expected.filter(
+          (id) =>
+            knownMissingIds.includes(id) ||
+            !report?.tests?.some(
+              (test) => test.id === id && test.attempts.some((a) => a.executed),
+            ),
+        )
+      : [],
+    lastStarted: lastStartedId,
+    extra: reportState === "id-mismatch" ? extraReportCount : 0,
+    failures: (report?.tests ?? [])
+      .flatMap((test) =>
+        (test.attempts ?? [])
+          .filter(
+            (attempt) =>
+              attempt.failure ||
+              ["skipped", "interrupted"].includes(attempt.status),
+          )
+          .map((attempt) => ({
+            id: test.id,
+            attempts: test.attempts.length,
+            status: attempt.status,
+            executed: attempt.executed,
+            retry: attempt.retry,
+            durationMs: attempt.durationMs,
+          })),
+      )
+      .slice(0, 10000),
+  };
+  const phaseName = discovery
+    ? "preflight"
+    : phase === "functional"
+      ? "functional"
+      : ["setup", "auth-prep", "template", "control", "finish"].includes(phase)
+        ? phase
+        : "preflight";
+  const fallbackPrimary = () => ({
+    kind:
+      processSummary.outcome === "timeout"
+        ? "timeout"
+        : reportState !== "valid" || report?.status !== "passed"
+          ? "report"
+          : "process",
+    id: null,
+    retry: null,
+    status: null,
+    matcher: null,
+    file: null,
+    line: null,
+    column: null,
+    source: null,
+    operation: null,
+    service: null,
+    exit: processSummary.code,
+    code:
+      processSummary.interruption ??
+      (processSummary.outcome === "passed" ? null : "unknown"),
+    sqlState: null,
+    health: null,
+    oomKilled: null,
+    expectedStatus: null,
+    actualStatus: null,
+    test: null,
+  });
+  const processFirst =
+    Boolean(processSummary.interruption) ||
+    [
+      "timeout",
+      "output-limit",
+      "process-error",
+      "termination-unconfirmed",
+      "signaled",
+      "interrupted",
+    ].includes(processSummary.outcome);
+  const reportFailure = reportValid && report?.status !== "passed";
+  const processFallback = () => ({
+    ...fallbackPrimary(),
+    kind: processSummary.outcome === "timeout" ? "timeout" : "process",
+  });
+  const reportFallback = () => ({
+    ...fallbackPrimary(),
+    kind: "report",
+    code: reportState === "valid" ? null : "unknown",
+  });
+  const primaryFailure = processFirst
+    ? processFallback()
+    : (asPrimary(failureEvents[0]) ??
+      (reportFailure
+        ? reportFallback()
+        : processSummary.outcome === "passed"
+          ? null
+          : processFallback()));
+  diagnostic.playwright = {
+    phase: phaseName,
+    process: processSummary,
+    report: reportProjection,
+    primary: primaryFailure,
+    secondary: (processFirst ? failureEvents : failureEvents.slice(1))
+      .slice(0, 32)
+      .map(asPrimary),
+    expected,
+    evidenceComplete:
+      reportValid && !sidecarIncomplete && !report?.collectionFailed,
+    truncated: report?.sidecarTruncated === true || sidecarTruncated,
+    evidenceCode:
+      reportState !== "valid"
+        ? reportState === "missing"
+          ? "report-missing"
+          : reportState === "unreadable"
+            ? "report-unreadable"
+            : "report-invalid"
+        : sidecarIncomplete
+          ? "sidecar-incomplete"
+          : report?.collectionFailed
+            ? "diagnostics-incomplete"
+            : null,
+  };
+  if (
+    !discovery &&
+    (result.outcome !== "passed" ||
+      !reportValid ||
+      report.status !== "passed" ||
+      attempts.some((a) =>
+        ["failed", "timedOut", "interrupted"].includes(a.status),
+      ))
+  ) {
+    {
+      const current = projectDiagnostic({
+        schema: 1,
+        stage: "e2e",
+        status: "failed",
+        phase: phaseName,
+        process: processSummary,
+        report: reportProjection,
+        primary: diagnostic.playwright.primary,
+        secondary: diagnostic.playwright.secondary,
+        cleanup: {
+          status: "not-run",
+          confirmed: false,
+          remaining: null,
+          unknownOperations: 0,
+          errors: [],
+        },
+        evidence: {
+          complete: diagnostic.playwright.evidenceComplete,
+          truncated: diagnostic.playwright.truncated,
+          ...(diagnostic.playwright.evidenceCode
+            ? { code: diagnostic.playwright.evidenceCode }
+            : sidecarIncomplete
+              ? { code: "sidecar-incomplete" }
+              : {}),
+        },
+        runId: id,
+      });
+      console.error(formatDiagnosticSummary(current));
+    }
+  }
+  if (!reportValid) {
+    const error =
+      result.outcome === "passed"
+        ? new Error(`Playwright ${phase} report ${reportState}`)
+        : commandError(result);
+    error.cause = { process: processSummary, report: reportState };
+    throw error;
+  }
   if (!discovery) {
     if (report.collectionFailed) diagnostic.collectionFailed = true;
     for (const test of report.tests) {
@@ -942,8 +1656,17 @@ async function browser(discovery, phase, expected, parent = main) {
           !diagnostic.results[id].executed,
       ))
   )
-    throw new Error(
-      `Playwright ${phase} did not pass all selected scenarios (exit ${code})`,
+    throw Object.assign(
+      new Error(
+        `Playwright ${phase} did not pass all selected scenarios (exit ${code})`,
+      ),
+      {
+        cause: {
+          process: processSummary,
+          report: reportState,
+          primary: diagnostic.playwright.primary,
+        },
+      },
     );
   return report.tests;
 }
@@ -1087,6 +1810,7 @@ async function waitReady(database, image, budget = stage(60_000, main), owner) {
   throw new Error("The disposable HTTPS stand is not ready", { cause: first });
 }
 async function waitDatabase() {
+  diagnostic.currentPhase = "readiness";
   // A new volume can take longer to fsync on a development machine.
   // Wait for the configured healthcheck before Compose evaluates dependencies.
   const budget = stage(180_000, main);
@@ -2171,8 +2895,10 @@ async function startControl() {
 }
 async function exerciseUi() {
   const { phases } = selection;
+  diagnostic.currentPhase = "setup";
   await browser(false, "setup", phases.setup);
   if (!phases["auth-prep"]) return;
+  diagnostic.currentPhase = "bootstrap";
   await initialize(standDatabase, previousLedger?.image ?? runtimeImage);
   if (plan.mode === "upgrade") {
     diagnostic.upgrade = "failed";
@@ -2293,12 +3019,15 @@ async function exerciseUi() {
   await run("restart", "server");
   await assertServiceImage("server", runtimeImage);
   await waitReady(standDatabase, runtimeImage);
+  diagnostic.currentPhase = "auth-prep";
   await browser(false, "auth-prep", phases["auth-prep"]);
   const workload = ["functional", "import", "rules", "clear"].filter(
     (phase) => phases[phase],
   );
   if (!workload.length) return;
+  diagnostic.currentPhase = "template";
   await prepareTemplate();
+  diagnostic.currentPhase = "control";
   sqlEngine = await prepareSqlEngine(engine, main, diagnostic);
   await startControl();
   // Benchmarks run after functional assertions that inspect the first audit page.
@@ -2309,16 +3038,22 @@ async function exerciseUi() {
   for (const phase of workload) {
     let failure;
     try {
+      diagnostic.currentPhase = "functional";
       await browser(false, phase, phases[phase], parent);
     } catch (error) {
       failure = phaseFailure.signal.reason ?? error;
+      diagnostic.failurePhase ??= diagnostic.currentPhase;
     }
     try {
+      diagnostic.currentPhase = "finish";
       await lifecycle.finishPhase(stage(controlBudgetMs, main));
     } catch (error) {
       if (failure)
         controlErrors.push({ phase: "finish", ...describeError(error) });
-      else failure = error;
+      else {
+        failure = error;
+        diagnostic.failurePhase ??= "finish";
+      }
     }
     if (failure) throw failure;
   }
@@ -2547,6 +3282,16 @@ let failed = false;
 
 async function check(name, operation) {
   diagnostic.failedCheck = name;
+  diagnostic.currentPhase =
+    name === "docker"
+      ? "engine"
+      : /^(images|compose|compose-upgrade|compose-rule-job|prepare-|verify-)/.test(
+            name,
+          )
+        ? "artifact"
+        : /ledger/.test(name)
+          ? "ledger"
+          : "preflight";
   const result = await operation();
   diagnostic.checks[name] = result ?? true;
   delete diagnostic.failedCheck;
@@ -2600,6 +3345,7 @@ async function extendedBindCheck(image) {
 }
 
 async function preflight() {
+  diagnostic.currentPhase = "preflight";
   const budget = stage(240_000, main);
   if (Number(process.versions.node.split(".")[0]) < 24)
     throw new Error("Acceptance requires Node.js 24 or newer");
@@ -2673,6 +3419,7 @@ async function preflight() {
         : "bundled Chromium and headless shell";
     });
   }
+  diagnostic.currentPhase = "engine";
   engine = await check("docker", () =>
     localEngine(docker, plan, options, budget),
   );
@@ -2695,6 +3442,7 @@ async function preflight() {
   if (needsRuleBarrier(selection)) targets.add("rule-job");
   for (const target of ["web", "verify", "rule-job"])
     if (plan.references[target]) targets.add(target);
+  diagnostic.currentPhase = "artifact";
   snapshot = await collectInputs(root, targets, plan, engine);
   diagnostic.sourceSetId = snapshot.releaseSourceSet;
   checkpoint("snapshot");
@@ -2870,6 +3618,7 @@ async function preflight() {
 }
 
 try {
+  diagnostic.currentPhase = "startup";
   await preflight();
   if (!plan.preflight && !plan.prepare && !plan.verifyArtifact) {
     const readLedger = async (target) => {
@@ -2937,6 +3686,7 @@ try {
       await isolation.verify(budget);
     }
     standAttempted = true;
+    diagnostic.currentPhase = "startup";
     ownership.set(id, "intent", {
       type: "compose-project",
       label: projectLabel,
@@ -3026,14 +3776,18 @@ try {
       )) !== "t"
     )
       throw new Error("Unconfirmed baseline durability");
+    diagnostic.currentPhase = "certificate";
     await browserCertificates();
     if (!plan.certificatesOnly) await exerciseUi();
   }
 } catch (error) {
   failed = true;
   failure = error;
+  diagnostic.failurePhase ??= diagnostic.currentPhase;
 } finally {
+  diagnostic.currentPhase = "cleanup";
   const cleanupErrors = [...secondaryErrors];
+  finalCleanupErrors = cleanupErrors;
   const reportCleanupError = (error) => {
     cleanupErrors.push(error);
     console.error("E2E cleanup failed", describeError(error));
@@ -3189,8 +3943,10 @@ try {
     failure = main.signal.reason;
   }
   if (!failed && firstScenarioLogError) failure = firstScenarioLogError;
-  else if (!failed && cleanupErrors.length)
+  else if (!failed && cleanupErrors.length) {
     failure = new AggregateError(cleanupErrors, "E2E cleanup failed");
+    diagnostic.failurePhase ??= "cleanup";
+  }
   diagnostic.status = !failed && failure === undefined ? "passed" : "failed";
   diagnostic.exitCode =
     main.signal.reason?.exitCode ?? (diagnostic.status === "passed" ? 0 : 1);
@@ -3274,6 +4030,7 @@ try {
       describeError(error),
     );
   }
+  await savePublicDiagnostic();
   console.log(
     x1
       ? `Diagnostic x${extended ? 100 : 1}. Report: ${outputDirectory}`

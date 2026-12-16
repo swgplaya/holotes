@@ -171,6 +171,7 @@ backend/crates/server/tests/support/*
 !frontend/scripts/e2e-control.mjs
 !frontend/scripts/e2e-browser-cli.mjs
 !frontend/scripts/e2e-browser-linux.sh
+!frontend/scripts/e2e-diagnostics.mjs
 !frontend/scripts/e2e-ownership.mjs
 !frontend/scripts/e2e-process-cli.mjs
 !frontend/scripts/e2e-process-win.ps1
