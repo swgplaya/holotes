@@ -3,7 +3,13 @@
 
 import { randomUUID } from "node:crypto";
 import { type Page, type Request } from "@playwright/test";
-import { expect, test as isolatedTest } from "./scenario";
+import {
+  captureCi9Observation,
+  expect,
+  markCi9Observation,
+  markCi9Profile,
+  test as isolatedTest,
+} from "./scenario";
 
 const password = process.env.HOLOTES_E2E_PASSWORD;
 if (!password) throw new Error("Missing ephemeral fixture password");
@@ -613,6 +619,7 @@ for (const lateStatus of [401, 202] as const) {
   }) => {
     await login(page, rulesState.scenarioUser);
     const oldUser = await current(page);
+    markCi9Profile(context, "old", oldUser);
     const other = `late-${randomUUID().slice(0, 8)}`;
     await fixtureUser(rulesState.administrator, other);
     await rules(page);
@@ -636,8 +643,10 @@ for (const lateStatus of [401, 202] as const) {
     });
     let acceptedIdFromServer: string | undefined;
     await page.route(applyPath, async (route) => {
+      markCi9Observation(context, "intercepted");
       const response = lateStatus === 202 ? await route.fetch() : undefined;
       if (response) {
+        markCi9Observation(context, "apply", response.status());
         expect(response.status()).toBe(202);
         acceptedIdFromServer = ((await response.json()) as { id: string }).id;
       }
@@ -656,6 +665,7 @@ for (const lateStatus of [401, 202] as const) {
         routeFinished.resolve();
       }
     });
+    let released = false;
     try {
       await apply(page).click();
       await intercepted.promise;
@@ -670,12 +680,15 @@ for (const lateStatus of [401, 202] as const) {
         oldUser.id,
       );
       const newUser = await current(next);
+      markCi9Profile(context, "new", newUser);
       await expect(page.getByRole("navigation")).toBeVisible();
       await expect(page.locator(".account")).toContainText(other);
       await pollProfile(async (ms) => (await current(page, ms)).id).toBe(
         newUser.id,
       );
       release.resolve();
+      markCi9Observation(context, "release");
+      released = true;
       await routeFinished.promise;
       expect(["response", "cancelled"]).toContain(await outcome.promise);
       await expect(page.getByRole("navigation")).toBeVisible();
@@ -696,7 +709,14 @@ for (const lateStatus of [401, 202] as const) {
       if (acceptedIdFromServer)
         expect(stored?.id).not.toBe(acceptedIdFromServer);
     } finally {
-      release.resolve();
+      if (!released) {
+        try {
+          await captureCi9Observation(context);
+        } catch {
+          // The fixture captures a bounded fallback before context teardown.
+        }
+        release.resolve();
+      }
     }
   });
 }

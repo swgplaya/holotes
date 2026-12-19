@@ -107,6 +107,150 @@ const shaPattern = /^[a-f0-9]{64}$/;
 const versionPattern = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$/;
 const maxSummaryBytes = 256 * 1024;
 const maxEvents = 32;
+const observedFailureIds = new Set([
+  "auth-prep",
+  "jobs-late-202",
+  "banking-statement",
+]);
+const observationRoutes = new Set([
+  "status",
+  "csrf",
+  "login",
+  "logout",
+  "profile",
+  "imports",
+  "transactions",
+  "rules",
+  "categories",
+  "rules-apply",
+  "rules-jobs",
+  "classifications",
+  "other",
+]);
+const observationEvents = new Set([
+  "request",
+  "response",
+  "requestfinished",
+  "requestfailed",
+  "pageerror",
+  "close",
+  "click",
+  "submit",
+  "invalid",
+  "focus",
+  "storage",
+  "pagehide",
+  "state",
+  "mount",
+  "unmount",
+  "document",
+  "fetch",
+  "fetch-result",
+  "step",
+  "intercepted",
+  "release",
+  "apply",
+]);
+const observationPages = new Set(["main", "next", "api", "other"]);
+const observationSources = new Set(["browser", "fetch", "dom", "api"]);
+const observationStates = new Set([
+  "loading",
+  "setup",
+  "unknown",
+  "login",
+  "offline",
+  "ready",
+  "nav-visible",
+  "nav-hidden",
+  "alert",
+  "busy",
+  "editor",
+  "counter-877",
+  "counter-876",
+  "counter-875",
+  "counter-other",
+  "wide",
+  "narrow",
+  "sidebar",
+  "no-sidebar",
+  "pnl-true",
+  "pnl-false",
+  "pnl-unknown",
+  "cf-true",
+  "cf-false",
+  "cf-unknown",
+  "pnl-category-selected",
+  "pnl-category-empty",
+  "cf-category-selected",
+  "cf-category-empty",
+  "comment-empty",
+  "comment-filled",
+  "saved-row-present",
+  "saved-row-absent",
+  "next-row-present",
+  "next-row-absent",
+  "filter-expected",
+  "filter-other",
+  "page-1",
+  "page-other",
+  "size-25",
+  "size-other",
+  "get-before-put-result",
+  "idempotency-key-present",
+  "idempotency-key-absent",
+  "idempotency-key-unknown",
+  "put-json-ok",
+  "put-json-error",
+  "version",
+  "put-body-unknown",
+  "comment-unknown",
+  "comment-key-present",
+  "comment-key-absent",
+  "pnl-category-key-present",
+  "pnl-category-key-absent",
+  "cf-category-key-present",
+  "cf-category-key-absent",
+  "version-incremented",
+  "version-unexpected",
+  "response-version-unknown",
+  "transaction-match",
+  "transaction-mismatch",
+  "pnl-decision-key-present",
+  "pnl-decision-key-absent",
+  "cf-decision-key-present",
+  "cf-decision-key-absent",
+  "pnl-decision-match",
+  "pnl-decision-mismatch",
+  "cf-decision-match",
+  "cf-decision-mismatch",
+  "pnl-category-match",
+  "pnl-category-mismatch",
+  "cf-category-match",
+  "cf-category-mismatch",
+  "comment-match",
+  "comment-mismatch",
+  "profile-json-ok",
+  "profile-user-expected",
+  "profile-user-other",
+  "profile-user-unknown",
+  "login-json-ok",
+  "csrf-json-ok",
+  "profile-same",
+  "profile-different",
+  "profile-old",
+  "profile-new",
+  "profile-other",
+  "session-same",
+  "session-different",
+]);
+const observationCodes = new Set([
+  "abort",
+  "network",
+  "json-ok",
+  "json-error",
+  "response",
+  "unknown",
+]);
 const operationNames = new Set([
   "cargo",
   "cargo-test",
@@ -164,6 +308,7 @@ const primaryFields = [
   "actualStatus",
   "test",
 ];
+const primaryOptionalFields = ["sequence"];
 
 function integer(value, min = 0, max = 2147483647) {
   return Number.isSafeInteger(value) && value >= min && value <= max;
@@ -195,7 +340,23 @@ function safeLocation(file, line, column) {
 }
 function validPrimary(value) {
   if (value === null) return true;
-  if (!onlyKeys(value, primaryFields) || !hasKeys(value, primaryFields))
+  if (
+    !onlyKeys(value, [
+      ...primaryFields,
+      ...primaryOptionalFields,
+      "observation",
+    ]) ||
+    !hasKeys(value, primaryFields)
+  )
+    return false;
+  if (
+    value.sequence !== undefined &&
+    !integer(value.sequence, 1, maxEvents + 1)
+  )
+    return false;
+  if (value.observation !== undefined && !validObservation(value.observation))
+    return false;
+  if (value.observation !== undefined && !observedFailureIds.has(value.id))
     return false;
   if (!kinds.includes(value.kind)) return false;
   if (
@@ -264,6 +425,69 @@ function validPrimary(value) {
   )
     return false;
   return true;
+}
+
+export function validObservation(value) {
+  if (
+    !onlyKeys(value, ["schema", "events", "dropped", "incomplete"]) ||
+    !hasKeys(value, ["schema", "events", "dropped", "incomplete"]) ||
+    value.schema !== 1 ||
+    !Array.isArray(value.events) ||
+    value.events.length > 32 ||
+    typeof value.dropped !== "boolean" ||
+    typeof value.incomplete !== "boolean"
+  )
+    return false;
+  if (Buffer.byteLength(JSON.stringify(value), "utf8") > 8192) return false;
+  return value.events.every((event) => {
+    if (
+      !onlyKeys(event, [
+        "n",
+        "d",
+        "m",
+        "t",
+        "p",
+        "s",
+        "r",
+        "v",
+        "c",
+        "b",
+        "b2",
+        "signal",
+        "aborted",
+        "ms",
+        "runnerMs",
+        "status",
+        "method",
+        "num",
+      ]) ||
+      !hasKeys(event, ["n", "t", "p", "s", "r"])
+    )
+      return false;
+    return (
+      integer(event.n, 1, 1000000) &&
+      (event.d === undefined || integer(event.d, 1, 1000000)) &&
+      (event.m === undefined || integer(event.m, 1, 1000000)) &&
+      observationEvents.has(event.t) &&
+      observationPages.has(event.p) &&
+      observationSources.has(event.s) &&
+      observationRoutes.has(event.r) &&
+      (event.v === undefined || observationStates.has(event.v)) &&
+      (event.c === undefined || observationCodes.has(event.c)) &&
+      (event.b === undefined || typeof event.b === "boolean") &&
+      (event.b2 === undefined || typeof event.b2 === "boolean") &&
+      (event.signal === undefined || typeof event.signal === "boolean") &&
+      (event.aborted === undefined || typeof event.aborted === "boolean") &&
+      (event.ms === undefined || integer(event.ms, 0, 86400000)) &&
+      (event.runnerMs === undefined || integer(event.runnerMs, 0, 86400000)) &&
+      (event.status === undefined || integer(event.status, 100, 599)) &&
+      (event.method === undefined ||
+        ["GET", "POST", "PUT", "PATCH", "DELETE", "OTHER"].includes(
+          event.method,
+        )) &&
+      (event.num === undefined || integer(event.num, 0, 10000))
+    );
+  });
 }
 function validProcess(value) {
   return (
@@ -479,7 +703,7 @@ export function projectDiagnostic(input) {
         ? null
         : plainObject(input.primary)
           ? Object.fromEntries(
-              primaryFields
+              [...primaryFields, ...primaryOptionalFields, "observation"]
                 .filter((key) => Object.hasOwn(input.primary, key))
                 .map((key) => [key, input.primary[key]]),
             )
@@ -490,7 +714,7 @@ export function projectDiagnostic(input) {
           .map((entry) =>
             plainObject(entry)
               ? Object.fromEntries(
-                  primaryFields
+                  [...primaryFields, ...primaryOptionalFields, "observation"]
                     .filter((key) => Object.hasOwn(entry, key))
                     .map((key) => [key, entry[key]]),
                 )
@@ -607,6 +831,21 @@ export function validateDiagnostic(value) {
       ].includes(value.evidence.code))
   )
     throw new Error("invalid-diagnostic-schema");
+  const observedFailures = [value.primary, ...value.secondary].filter(
+    (failure) => failure?.observation !== undefined,
+  );
+  if (
+    observedFailures.length &&
+    (value.stage !== "e2e" ||
+      value.status !== "failed" ||
+      !["auth-prep", "functional"].includes(value.phase) ||
+      observedFailures.some(
+        (failure) =>
+          (failure.id === "auth-prep") !== (value.phase === "auth-prep") ||
+          !["failed", "timedOut", "interrupted"].includes(failure.status),
+      ))
+  )
+    throw new Error("invalid-observation-context");
   if (
     value.runId !== undefined &&
     (typeof value.runId !== "string" || !/^[a-f0-9]{12,32}$/.test(value.runId))
@@ -706,20 +945,41 @@ function locationFrom(error, step, test) {
 
 function findTerminalExpect(result) {
   const errors = Array.isArray(result.errors) ? result.errors : [];
+  const stepsFound = [];
   function walk(steps) {
     for (const step of steps ?? []) {
-      if (
-        step.category === "expect" &&
-        step.error &&
-        errors.some((error) => error === step.error)
-      )
-        return step;
-      const nested = walk(step.steps);
-      if (nested) return nested;
+      if (step.category === "expect" && step.error) stepsFound.push(step);
+      walk(step.steps);
     }
-    return null;
   }
-  return walk(result.steps);
+  walk(result.steps);
+  const identical = stepsFound.find((step) =>
+    errors.some((error) => error === step.error),
+  );
+  if (identical) return identical;
+  const normalize = (message) =>
+    typeof message === "string"
+      ? message.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+      : null;
+  const terminal = errors[0];
+  const normalized = normalize(terminal?.message);
+  if (!normalized) return null;
+  const origin = locationFrom(terminal, null, null);
+  if (!origin.file || origin.line === null || origin.column === null)
+    return null;
+  const matches = stepsFound.filter((step) => {
+    if (normalize(step.error?.message) !== normalized) return false;
+    const candidate = locationFrom(step.error, step, null);
+    return (
+      candidate.file !== null &&
+      candidate.line !== null &&
+      candidate.column !== null &&
+      candidate.file === origin.file &&
+      candidate.line === origin.line &&
+      candidate.column === origin.column
+    );
+  });
+  return matches.length === 1 ? matches[0] : null;
 }
 
 export function projectFailure({ id = null, result, test, global = false }) {
@@ -727,9 +987,13 @@ export function projectFailure({ id = null, result, test, global = false }) {
   const expectStep = !global ? findTerminalExpect(result ?? {}) : null;
   const error = expectStep?.error ?? (global ? result : result?.errors?.[0]);
   const loc = locationFrom(error, expectStep, test);
+  const normalizedMessage =
+    typeof error?.message === "string"
+      ? error.message.replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
+      : null;
   const matcherMatch =
     expectStep && typeof error?.message === "string"
-      ? error.message.match(/expect(?:\([^\r\n]*?\))?\.(to[A-Za-z]+)\(/)
+      ? normalizedMessage.match(/expect(?:\([^\r\n]*?\))?\.(to[A-Za-z]+)\(/)
       : null;
   const matcher =
     matcherMatch && matcherNames.has(matcherMatch[1]) ? matcherMatch[1] : null;

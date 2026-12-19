@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import {
   formatDiagnosticSummary,
   projectDiagnostic,
+  validObservation,
   writeDiagnostic,
 } from "./e2e-diagnostics.mjs";
 import {
@@ -1270,6 +1271,48 @@ async function browser(discovery, phase, expected, parent = main) {
   } catch (error) {
     reportState = error?.code === "ENOENT" ? "missing" : "unreadable";
   }
+  const observationContext = (failureId, failurePhase, status) =>
+    ["failed", "timedOut", "interrupted"].includes(status) &&
+    ((failureId === "auth-prep" && failurePhase === "auth-prep") ||
+      (["jobs-late-202", "banking-statement"].includes(failureId) &&
+        failurePhase === "functional"));
+  if (reportState === "valid" && report) {
+    let malformedObservation = false;
+    const sanitizeFailure = (failure, failureId, failurePhase, status) => {
+      if (
+        failure &&
+        failure.observation !== undefined &&
+        (!observationContext(failureId, failurePhase, status) ||
+          failure.status !== status ||
+          !validObservation(failure.observation))
+      ) {
+        delete failure.observation;
+        malformedObservation = true;
+      }
+    };
+    for (const event of report.failureEvents ?? []) {
+      const item = report.tests.find((test) => test?.id === event?.id);
+      const attempts = Array.isArray(item?.attempts) ? item.attempts : [];
+      const attempt = attempts.find(
+        (candidate) => candidate.retry === event?.retry,
+      );
+      sanitizeFailure(
+        event,
+        event?.id,
+        item?.phase,
+        attempt?.status === event?.status ? event?.status : null,
+      );
+    }
+    for (const item of report.tests ?? [])
+      for (const attempt of Array.isArray(item?.attempts) ? item.attempts : [])
+        sanitizeFailure(
+          attempt?.failure,
+          item?.id,
+          item?.phase,
+          attempt.status,
+        );
+    if (malformedObservation) report.collectionFailed = true;
+  }
   if (
     reportState === "valid" &&
     expected &&
@@ -1325,7 +1368,11 @@ async function browser(discovery, phase, expected, parent = main) {
                   "tls",
                   "cleanup",
                   "unknown",
-                ].includes(attempt.failure.kind))),
+                ].includes(attempt.failure.kind) &&
+                (attempt.failure.observation === undefined ||
+                  (test.id &&
+                    observationContext(test.id, test.phase, attempt.status) &&
+                    validObservation(attempt.failure.observation))))),
         ),
     );
     const knownFailureIds = report.failureEvents.every(
@@ -1401,9 +1448,28 @@ async function browser(discovery, phase, expected, parent = main) {
               event.event === "end" &&
               event.failure &&
               (event.id === null || expected?.includes(event.id))
-            )
-              sidecarEvents.push({ ...event.failure, id: event.id });
-            else if (event.event === "global" && event.failure?.id === null)
+            ) {
+              const failure = { ...event.failure, id: event.id };
+              if (
+                failure.observation !== undefined &&
+                (!observationContext(event.id, event.phase, failure.status) ||
+                  failure.status !== event.status ||
+                  !observationContext(event.id, event.phase, event.status) ||
+                  !validObservation(failure.observation))
+              ) {
+                delete failure.observation;
+                sidecarIncomplete = true;
+              }
+              if (Number.isInteger(event.sequence) && event.sequence > 0)
+                failure.sequence = event.sequence;
+              else if (
+                Number.isInteger(failure.sequence) &&
+                failure.sequence > 0
+              )
+                event.sequence = failure.sequence;
+              failure.phase = event.phase;
+              sidecarEvents.push(failure);
+            } else if (event.event === "global" && event.failure?.id === null)
               sidecarEvents.push(event.failure);
           } catch {
             sidecarIncomplete = true;
@@ -1424,15 +1490,28 @@ async function browser(discovery, phase, expected, parent = main) {
   const finalAttempts = testsWithAttempts
     .map((test) => test.attempts.at(-1))
     .filter(Boolean);
-  const failureEvents = report?.failureEvents ?? sidecarEvents;
+  const failureEvents = report
+    ? report.failureEvents.map((event) => ({
+        ...event,
+        phase: report.tests.find((test) => test.id === event.id)?.phase,
+      }))
+    : sidecarEvents;
   const asPrimary = (event) =>
     event
       ? {
           kind: event.kind,
           id: event.id ?? null,
           retry: event.retry ?? null,
+          ...(Number.isInteger(event.sequence) && event.sequence > 0
+            ? { sequence: event.sequence }
+            : {}),
           status: event.status ?? null,
           matcher: event.matcher ?? null,
+          ...(event.observation &&
+          observationContext(event.id, event.phase, event.status) &&
+          validObservation(event.observation)
+            ? { observation: event.observation }
+            : {}),
           file: event.file ?? null,
           line: event.line ?? null,
           column: event.column ?? null,

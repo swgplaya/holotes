@@ -3,7 +3,7 @@
 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { expect, test } from "./scenario";
+import { captureCi9Observation, expect, test } from "./scenario";
 import type { Page } from "@playwright/test";
 
 const password = process.env.HOLOTES_E2E_PASSWORD;
@@ -733,23 +733,34 @@ test("prepare isolated authentication account @case-auth-prep @phase-auth-prep",
   page,
   baseURL,
 }) => {
-  await page.goto("/");
-  await login(page);
-  await expect(page.getByRole("navigation")).toBeVisible();
-  const proof = await (await page.request.get("/api/v1/auth/csrf")).json();
-  for (const name of [
-    "identity-sessions",
-    "identity-race-old",
-    "identity-race-new",
-    "clear-late-poll",
-  ]) {
-    const created = await page.request.post("/api/v1/users", {
-      headers: { origin: baseURL!, "x-csrf-token": proof.csrf_token },
-      data: { login: name, role: "administrator", password: fixturePassword },
-    });
-    expect(created.status()).toBe(201);
+  try {
+    await page.goto("/");
+    await login(page);
+    await expect(page.getByRole("navigation")).toBeVisible();
+    const csrfResponse = await page.request.get("/api/v1/auth/csrf");
+    const proof = await csrfResponse.json();
+    const csrfHeader = proof.csrf_token;
+    for (const name of [
+      "identity-sessions",
+      "identity-race-old",
+      "identity-race-new",
+      "clear-late-poll",
+    ]) {
+      const created = await page.request.post("/api/v1/users", {
+        headers: { origin: baseURL!, "x-csrf-token": csrfHeader },
+        data: { login: name, role: "administrator", password: fixturePassword },
+      });
+      expect(created.status()).toBe(201);
+    }
+    await page.getByRole("button", { name: "Выйти", exact: true }).click();
+  } catch (error) {
+    try {
+      await captureCi9Observation(page.context());
+    } catch {
+      // The fixture keeps a bounded fallback snapshot if capture is unavailable.
+    }
+    throw error;
   }
-  await page.getByRole("button", { name: "Выйти", exact: true }).click();
 });
 
 test("Russian shell, reload, two devices, secure cookie and logout @case-identity-two-devices @phase-functional", async ({

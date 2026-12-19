@@ -28,6 +28,7 @@ import {
   projectDiagnostic,
   projectFailure,
   readSourceSetId,
+  validObservation,
   validateDiagnostic,
   writeDiagnostic,
 } from "./e2e-diagnostics.mjs";
@@ -47,6 +48,131 @@ const sha = "a".repeat(64);
 const commit = "b".repeat(40);
 const id = "case-fixture-01";
 const sourceFile = "frontend/e2e/rules.spec.ts";
+
+async function observeR3(id, exercise) {
+  const source = await readFile(join(root, "frontend/e2e/scenario.ts"), "utf8");
+  const fixture = source
+    .split("ci9Observation: [")[1]
+    .split("scenarioOwner: [")[0];
+  const { outputText } = ts.transpileModule(
+    `({ci9Observation: [${fixture}}).ci9Observation[0]`,
+    {
+      compilerOptions: { target: ts.ScriptTarget.ES2022 },
+    },
+  );
+  const run = new Script(outputText).runInNewContext({
+    Buffer,
+    URL,
+    performance,
+    process: { env: {} },
+    ci9Capture: new WeakMap(),
+    ci9Mark: new WeakMap(),
+    ci9ExpectedProfile: new WeakMap(),
+  });
+  const listeners = {};
+  const page = { on: (name, fn) => (listeners[name] = fn) };
+  const bindings = {};
+  const context = {
+    request: {},
+    pages: () => [page],
+    on() {},
+    addInitScript() {},
+    exposeBinding(name, fn) {
+      bindings[name] = (item) => fn({ page }, item);
+    },
+  };
+  let result;
+  await run({ context }, () => exercise(bindings, listeners), {
+    tags: [`@case-${id}`],
+    project: { use: {} },
+    status: "failed",
+    attach: (_, { body }) => (result = JSON.parse(body)),
+  });
+  assert.equal(validObservation(result), true);
+  return result;
+}
+
+test("CI9 R3 request mount ends on unmount or new document", async () => {
+  const { events } = await observeR3("auth-prep", async (binding, page) => {
+    const request = () => ({
+      url: () => "https://example.test/api/v1/profile",
+      method: () => "GET",
+      allHeaders: async () => ({}),
+    });
+    binding.__ci9Document();
+    binding.__ci9Emit({ t: "mount" });
+    const old = request();
+    await page.request(old);
+    binding.__ci9Emit({ t: "unmount" });
+    await page.request(request());
+    binding.__ci9Emit({ t: "mount" });
+    binding.__ci9Document();
+    const current = request();
+    await page.request(current);
+    page.requestfinished(old);
+    page.requestfinished(current);
+  });
+  assert.deepEqual(
+    events
+      .filter(({ s }) => s === "browser")
+      .map(({ d, m, num }) => [d, m, num]),
+    [
+      [1, 2, undefined],
+      [1, undefined, undefined],
+      [2, undefined, undefined],
+      [1, 2, 3],
+      [2, undefined, 8],
+    ],
+  );
+});
+
+test("CI9 R3 Banking keeps the action preceding PUT", async () => {
+  const result = await observeR3("banking-statement", ({ __ci9Emit: emit }) => {
+    const noise = () => {
+      for (let i = 0; i < 40; i++) emit({ t: "focus" });
+    };
+    emit({ t: "click" });
+    emit({ t: "click" });
+    noise();
+    emit({ t: "click" });
+    emit({ t: "fetch", r: "classifications", method: "PUT" });
+    emit({ t: "click" });
+    noise();
+  });
+  assert.ok(result.dropped && result.incomplete);
+  assert.ok(
+    result.events.some(({ n, method }) => n === 44 && method === "PUT"),
+  );
+  assert.ok(result.events.some(({ n, t }) => n === 43 && t === "click"));
+});
+
+test("CI9 R3 observation phase matches failure ID", () => {
+  const observation = {
+    schema: 1,
+    events: [{ n: 1, t: "click", p: "main", s: "dom", r: "other" }],
+    dropped: false,
+    incomplete: false,
+  };
+  const accepted = [];
+  for (const id of ["auth-prep", "jobs-late-202", "banking-statement"]) {
+    for (const slot of ["primary", "secondary"]) {
+      const failure = primary({ id, observation });
+      const report = diagnostic({
+        phase: id === "auth-prep" ? "auth-prep" : "functional",
+        [slot]: slot === "primary" ? failure : [failure],
+      });
+      validateDiagnostic(report);
+      report.phase = report.phase === "functional" ? "auth-prep" : "functional";
+      try {
+        validateDiagnostic(report);
+        accepted.push([id, slot]);
+      } catch (error) {
+        assert.match(error.message, /invalid-observation-context/);
+      }
+    }
+  }
+  assert.deepEqual(accepted, []);
+});
 
 function workflowSteps(source) {
   const lines = source.replaceAll("\r\n", "\n").split("\n");
@@ -177,6 +303,7 @@ async function exerciseRunnerBrowser({
   phase = "functional",
   expected,
   outcome = "passed",
+  sidecar = null,
 }) {
   const outputDirectory = await mkdtemp(
     join(tmpdir(), "holotes-runner-contract-"),
@@ -191,6 +318,8 @@ async function exerciseRunnerBrowser({
       options.env.HOLOTES_E2E_PLAYWRIGHT_REPORT,
       JSON.stringify(report),
     );
+    if (sidecar !== null)
+      await writeFile(options.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS, sidecar);
     return {
       outcome,
       code: outcome === "passed" ? 0 : outcome === "timeout" ? null : 101,
@@ -221,6 +350,7 @@ async function exerciseRunnerBrowser({
     readFile,
     lstat,
     projectDiagnostic,
+    validObservation,
     formatDiagnosticSummary,
     describeError: (error) => error?.message ?? String(error),
     commandError: () => new Error("synthetic child failure"),
@@ -1180,6 +1310,33 @@ test("A4: terminal expect correlation uses identity and nested step order", () =
   assert.equal(value.line, 20);
   assert.equal(value.matcher, "toBe");
   assert.equal(value.retry, 1);
+  const ansiStepError = {
+    message: "\u001b[31mError: expect(locator).toBeVisible()\u001b[0m",
+    location: { file: sourceFile, line: 29, column: 11 },
+  };
+  const ansiTerminalError = {
+    message: "Error: expect(locator).toBeVisible()",
+    location: { file: sourceFile, line: 29, column: 11 },
+  };
+  const ansi = projectFailure({
+    id: "auth-prep",
+    result: {
+      status: "failed",
+      retry: 0,
+      errors: [ansiTerminalError],
+      steps: [
+        {
+          category: "expect",
+          error: ansiStepError,
+          location: ansiStepError.location,
+        },
+      ],
+    },
+  });
+  assert.equal(ansi.kind, "assertion");
+  assert.equal(ansi.matcher, "toBeVisible");
+  assert.equal(ansi.line, 29);
+  assert.doesNotMatch(JSON.stringify(ansi), /\u001b|expect\(/);
   const ambiguous = projectFailure({
     id,
     result: {
@@ -1190,6 +1347,268 @@ test("A4: terminal expect correlation uses identity and nested step order", () =
   });
   assert.equal(ambiguous.kind, "unknown");
   assert.equal(ambiguous.matcher, null);
+});
+
+test("CI9: observation is bounded, reporter-projected, runner-validated, and finalized", async (t) => {
+  const directory = await tempDir(t);
+  const reportPath = join(directory, "report.json");
+  const prior = process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
+  t.after(() =>
+    prior === undefined
+      ? delete process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT
+      : (process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = prior),
+  );
+  process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
+  const testCase = { tags: ["@case-auth-prep", "@phase-auth-prep"] };
+  const reporter = new AcceptanceReporter();
+  reporter.onBegin({}, { allTests: () => [testCase] });
+  const observation = {
+    schema: 1,
+    events: [
+      { n: 1, t: "response", p: "main", s: "browser", r: "login", status: 200 },
+    ],
+    dropped: false,
+    incomplete: false,
+  };
+  reporter.onTestEnd(testCase, {
+    status: "failed",
+    retry: 0,
+    duration: 7,
+    workerIndex: 0,
+    errors: [],
+    steps: [],
+    attachments: [
+      {
+        name: "ci9-observation",
+        body: Buffer.from(JSON.stringify(observation)),
+      },
+    ],
+  });
+  reporter.onEnd({ status: "failed" });
+  const report = JSON.parse(await readFile(reportPath, "utf8"));
+  assert.deepEqual(report.failureEvents[0].observation, observation);
+  const source = await readFile(
+    join(root, "frontend", "scripts", "e2e.mjs"),
+    "utf8",
+  );
+  const delivered = await exerciseRunnerBrowser({
+    source,
+    report,
+    discovery: false,
+    phase: "auth-prep",
+    expected: ["auth-prep"],
+    outcome: "failed",
+  });
+  assert.equal(
+    JSON.stringify(delivered.diagnostic.playwright.primary.observation),
+    JSON.stringify(observation),
+  );
+  assert.equal(delivered.diagnostic.playwright.process.code, 101);
+  assert.equal(delivered.diagnostic.playwright.primary.id, "auth-prep");
+  assert.equal(delivered.diagnostic.playwright.primary.sequence, 1);
+  assert.equal(report.failureEvents[0].sequence, 1);
+
+  const passingAttempt = structuredClone(report);
+  passingAttempt.tests[0].attempts[0].status = "passed";
+  const rejectedContext = await exerciseRunnerBrowser({
+    source,
+    report: passingAttempt,
+    discovery: false,
+    phase: "auth-prep",
+    expected: ["auth-prep"],
+  });
+  assert.equal(
+    rejectedContext.diagnostic.playwright.primary.observation,
+    undefined,
+  );
+  assert.equal(rejectedContext.diagnostic.playwright.evidenceComplete, false);
+
+  const functional = structuredClone(report);
+  functional.tests[0].id = "jobs-late-202";
+  functional.tests[0].phase = "functional";
+  functional.tests[0].attempts[0].failure.id = "jobs-late-202";
+  functional.tests[0].attempts[0].failure.observation = {
+    ...observation,
+    events: [{ ...observation.events[0], n: 1 }],
+  };
+  const secondFunctional = structuredClone(functional.tests[0]);
+  secondFunctional.id = "banking-statement";
+  secondFunctional.attempts[0].failure.id = "banking-statement";
+  secondFunctional.attempts[0].failure.observation.events[0].n = 2;
+  functional.tests.push(secondFunctional);
+  functional.failureEvents = ["jobs-late-202", "banking-statement"].map(
+    (failureId, sequence) => ({
+      ...report.failureEvents[0],
+      id: failureId,
+      retry: 0,
+      sequence: sequence + 1,
+      observation: {
+        ...observation,
+        events: [{ ...observation.events[0], n: sequence + 1 }],
+      },
+    }),
+  );
+  const twoFailures = await exerciseRunnerBrowser({
+    source,
+    report: functional,
+    discovery: false,
+    phase: "functional",
+    expected: ["jobs-late-202", "banking-statement"],
+  });
+  assert.equal(twoFailures.diagnostic.playwright.primary.id, "jobs-late-202");
+  assert.equal(twoFailures.diagnostic.playwright.primary.retry, 0);
+  assert.equal(twoFailures.diagnostic.playwright.primary.sequence, 1);
+  assert.equal(
+    twoFailures.diagnostic.playwright.secondary[0].id,
+    "banking-statement",
+  );
+  assert.equal(twoFailures.diagnostic.playwright.secondary[0].retry, 0);
+  assert.equal(twoFailures.diagnostic.playwright.secondary[0].sequence, 2);
+  assert.equal(
+    twoFailures.diagnostic.playwright.secondary[0].observation.events[0].n,
+    2,
+  );
+  const functionalFinal = projectDiagnostic({
+    ...diagnostic({ phase: "functional" }),
+    primary: twoFailures.diagnostic.playwright.primary,
+    secondary: twoFailures.diagnostic.playwright.secondary,
+  });
+  const functionalInput = join(directory, "functional-input");
+  const functionalOutput = join(directory, "functional-output");
+  await mkdir(functionalInput);
+  await writeFile(
+    join(functionalInput, "e2e.json"),
+    `${JSON.stringify(functionalFinal)}\n`,
+  );
+  await finalizePublicDiagnostics(functionalInput, functionalOutput, false);
+  const functionalPublished = JSON.parse(
+    await readFile(join(functionalOutput, "e2e.json"), "utf8"),
+  );
+  assert.equal(functionalPublished.primary.id, "jobs-late-202");
+  assert.equal(functionalPublished.primary.sequence, 1);
+  assert.deepEqual(functionalPublished.primary.observation, observation);
+  assert.equal(functionalPublished.secondary[0].id, "banking-statement");
+  assert.equal(functionalPublished.secondary[0].sequence, 2);
+  assert.equal(functionalPublished.secondary[0].observation.events[0].n, 2);
+  assert.equal(
+    validObservation({
+      ...observation,
+      events: Array.from({ length: 33 }, (_, index) => ({
+        ...observation.events[0],
+        n: index + 1,
+      })),
+    }),
+    false,
+  );
+  const authDiagnostic = diagnostic({
+    phase: "auth-prep",
+    primary: { ...primary({ id: "auth-prep" }), observation },
+  });
+  assert.equal(validateDiagnostic(authDiagnostic), authDiagnostic);
+  assert.throws(
+    () => validateDiagnostic({ ...authDiagnostic, stage: "compose" }),
+    /invalid-observation-context/,
+  );
+  assert.throws(
+    () =>
+      validateDiagnostic({
+        ...authDiagnostic,
+        primary: {
+          ...authDiagnostic.primary,
+          status: "passed",
+        },
+      }),
+    /invalid-observation-context/,
+  );
+
+  const fallbackReport = structuredClone(report);
+  fallbackReport.tests[0].phase = "unknown";
+  fallbackReport.tests[0].attempts = {};
+  const fallbackEvent = {
+    event: "end",
+    id: "auth-prep",
+    phase: "auth-prep",
+    status: "failed",
+    sequence: 1,
+    failure: {
+      id: "auth-prep",
+      sequence: 1,
+      kind: "assertion",
+      retry: 0,
+      status: "failed",
+      matcher: "toBeVisible",
+      observation,
+    },
+  };
+  const fallback = await exerciseRunnerBrowser({
+    source,
+    report: fallbackReport,
+    discovery: false,
+    phase: "auth-prep",
+    expected: ["auth-prep"],
+    outcome: "failed",
+    sidecar: `${JSON.stringify(fallbackEvent)}\n`,
+  });
+  assert.ok(
+    fallback.diagnostic.playwright.primary,
+    JSON.stringify(fallback.diagnostic.playwright),
+  );
+  assert.equal(fallback.diagnostic.playwright.primary.id, "auth-prep");
+  assert.equal(fallback.diagnostic.playwright.primary.sequence, 1);
+  assert.equal(
+    JSON.stringify(fallback.diagnostic.playwright.primary.observation),
+    JSON.stringify(observation),
+  );
+  assert.equal(fallback.diagnostic.playwright.report.state, "invalid-schema");
+
+  const final = projectDiagnostic({
+    ...diagnostic({
+      phase: "auth-prep",
+      process: delivered.diagnostic.playwright.process,
+      primary: delivered.diagnostic.playwright.primary,
+    }),
+  });
+  assert.equal(validateDiagnostic(final), final);
+  const inputDir = join(directory, "input");
+  const outputDir = join(directory, "output");
+  await mkdir(inputDir);
+  await writeFile(join(inputDir, "e2e.json"), `${JSON.stringify(final)}\n`);
+  const publicDocs = await finalizePublicDiagnostics(
+    inputDir,
+    outputDir,
+    false,
+  );
+  const published = JSON.parse(
+    await readFile(join(outputDir, "e2e.json"), "utf8"),
+  );
+  assert.deepEqual(published.primary.observation, observation);
+  assert.equal(published.primary.sequence, 1);
+  assert.ok(publicDocs);
+
+  const secret = "CANARY_SECRET_ci9";
+  const malformed = structuredClone(report);
+  malformed.failureEvents[0].observation.events[0].secret = secret;
+  const rejected = await exerciseRunnerBrowser({
+    source,
+    report: malformed,
+    discovery: false,
+    phase: "auth-prep",
+    expected: ["auth-prep"],
+  });
+  assert.equal(rejected.diagnostic.playwright.primary.id, "auth-prep");
+  assert.equal(rejected.diagnostic.playwright.primary.kind, "unknown");
+  assert.equal(rejected.diagnostic.playwright.primary.observation, undefined);
+  assert.equal(rejected.diagnostic.playwright.evidenceComplete, false);
+  assert.doesNotMatch(JSON.stringify(rejected.diagnostic), new RegExp(secret));
+  assert.doesNotMatch(
+    formatDiagnosticSummary(
+      projectDiagnostic({
+        ...diagnostic(),
+        ...rejected.diagnostic.playwright,
+      }),
+    ),
+    new RegExp(secret),
+  );
 });
 
 test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure ordering", async (t) => {
@@ -1259,6 +1678,11 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     ],
   );
   assert.equal(report.failureEvents[0].id, id);
+  assert.equal(report.failureEvents[0].sequence, 1);
+  assert.equal(
+    report.failureEvents[0].sequence,
+    report.tests[0].attempts[0].failure.sequence,
+  );
   assert.equal(report.globalErrors[0].id, null);
   const events = (await readFile(eventPath, "utf8"))
     .trim()
@@ -1269,6 +1693,8 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     ["start", "end", "start", "global"],
   );
   assert.equal(events[1].failure.id, id);
+  assert.equal(events[1].sequence, 1);
+  assert.equal(events[1].failure.sequence, 1);
   assert.equal(events.at(-1).failure.id, null);
 });
 
@@ -1438,15 +1864,60 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
 
   const failedEventReport = structuredClone(discovery);
   failedEventReport.status = "failed";
+  failedEventReport.tests[0].id = "auth-prep";
+  failedEventReport.tests[0].phase = "auth-prep";
+  const observation = {
+    schema: 1,
+    events: [
+      { n: 1, t: "response", p: "main", s: "browser", r: "login", status: 200 },
+    ],
+    dropped: false,
+    incomplete: false,
+  };
   failedEventReport.failureEvents = [
-    { id, kind: "assertion", status: "failed" },
+    { id: "auth-prep", kind: "assertion", status: "failed", observation },
   ];
   const eventPriority = await exerciseRunnerBrowser({
     source,
     report: failedEventReport,
-    expected: [id, secondId],
+    expected: ["auth-prep", secondId],
   });
   assert.equal(eventPriority.diagnostic.playwright.primary.kind, "assertion");
+  assert.equal(
+    JSON.stringify(eventPriority.diagnostic.playwright.primary.observation),
+    JSON.stringify(observation),
+  );
+
+  const badObservationReport = structuredClone(failedEventReport);
+  badObservationReport.failureEvents[0].observation = {
+    ...observation,
+    events: [{ ...observation.events[0], secret: "CANARY_SECRET_ci9" }],
+  };
+  const badObservation = await exerciseRunnerBrowser({
+    source,
+    report: badObservationReport,
+    expected: ["auth-prep", secondId],
+  });
+  assert.equal(badObservation.diagnostic.playwright.primary.id, "auth-prep");
+  assert.equal(badObservation.diagnostic.playwright.primary.kind, "assertion");
+  assert.equal(
+    badObservation.diagnostic.playwright.primary.observation,
+    undefined,
+  );
+  assert.equal(badObservation.diagnostic.playwright.evidenceComplete, false);
+  assert.doesNotMatch(
+    JSON.stringify(badObservation.diagnostic),
+    /CANARY_SECRET_ci9/,
+  );
+  assert.doesNotMatch(
+    formatDiagnosticSummary(
+      projectDiagnostic({
+        ...diagnostic(),
+        ...badObservation.diagnostic.playwright,
+      }),
+    ),
+    /CANARY_SECRET_ci9/,
+  );
 
   const processFailure = await exerciseRunnerBrowser({
     source,

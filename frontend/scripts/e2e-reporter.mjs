@@ -8,7 +8,13 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { projectFailure } from "./e2e-diagnostics.mjs";
+import { projectFailure, validObservation } from "./e2e-diagnostics.mjs";
+
+const observationIds = new Set([
+  "auth-prep",
+  "jobs-late-202",
+  "banking-statement",
+]);
 
 /** @import {TestCase,TestResult,TestStep,FullConfig,Suite,FullResult} from "@playwright/test/reporter" */
 export default class AcceptanceReporter {
@@ -147,10 +153,30 @@ export default class AcceptanceReporter {
   onTestEnd(test, result) {
     const entry = this.tests.find((item) => item.test === test);
     if (entry) {
-      const failure =
+      let failure =
         result.status === "passed" || result.status === "skipped"
           ? null
           : projectFailure({ id: entry.id, result, test });
+      if (failure && observationIds.has(entry.id)) {
+        const attachments = result.attachments.filter(
+          (item) => item.name === "ci9-observation",
+        );
+        if (attachments.length === 1 && Buffer.isBuffer(attachments[0].body)) {
+          try {
+            const observation = JSON.parse(
+              attachments[0].body.toString("utf8"),
+            );
+            if (validObservation(observation))
+              failure = { ...failure, observation };
+            else this.collectionFailed = true;
+          } catch {
+            /* Invalid attachments are omitted; the original failure remains. */
+            this.collectionFailed = true;
+          }
+        } else this.collectionFailed = true;
+      }
+      const sequence = failure ? ++this.failureSequence : null;
+      if (failure) failure = { ...failure, sequence };
       const attempt = {
         status: result.status,
         executed: result.workerIndex >= 0 && result.status !== "skipped",
@@ -161,13 +187,19 @@ export default class AcceptanceReporter {
       (entry.attempts ??= []).push(attempt);
       if (failure) {
         const event = {
-          sequence: ++this.failureSequence,
+          sequence,
           id: entry.id,
           ...failure,
         };
         if (this.failureEvents.length < 32) this.failureEvents.push(event);
         else this.markSidecarTruncated();
-        this.appendSidecar({ event: "end", ...attempt, id: entry.id });
+        this.appendSidecar({
+          event: "end",
+          phase: entry.phase,
+          sequence,
+          ...attempt,
+          id: entry.id,
+        });
       }
     }
     if (
