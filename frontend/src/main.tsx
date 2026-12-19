@@ -179,13 +179,15 @@ function App() {
     mobile.addEventListener("change", closeOnDesktop);
     return () => mobile.removeEventListener("change", closeOnDesktop);
   }, []);
-  const revalidate = useCallback(() => {
+  const revalidate = useCallback((trigger?: "focus") => {
     authController.current?.abort();
     const controller = new AbortController();
     authController.current = controller;
     const generation = ++authGeneration.current;
     setUser(undefined);
-    setScreen("loading");
+    setScreen((current) =>
+      trigger === "focus" && current === "login" ? current : "loading",
+    );
     async function start() {
       try {
         const { initialized } = await read<{ initialized: boolean }>(
@@ -224,7 +226,7 @@ function App() {
       if (loginController.current) {
         focusRecheckPending.current = true;
       } else {
-        revalidate();
+        revalidate("focus");
       }
     };
     window.addEventListener("storage", storage);

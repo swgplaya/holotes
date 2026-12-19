@@ -1866,6 +1866,15 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
   failedEventReport.status = "failed";
   failedEventReport.tests[0].id = "auth-prep";
   failedEventReport.tests[0].phase = "auth-prep";
+  failedEventReport.tests[0].attempts = [
+    {
+      status: "failed",
+      executed: true,
+      retry: 0,
+      durationMs: 1,
+      failure: { kind: "assertion" },
+    },
+  ];
   const observation = {
     schema: 1,
     events: [
@@ -1875,7 +1884,13 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
     incomplete: false,
   };
   failedEventReport.failureEvents = [
-    { id: "auth-prep", kind: "assertion", status: "failed", observation },
+    {
+      id: "auth-prep",
+      kind: "assertion",
+      status: "failed",
+      retry: 0,
+      observation,
+    },
   ];
   const eventPriority = await exerciseRunnerBrowser({
     source,

@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { captureCi9Observation, expect, test } from "./scenario";
-import type { Page } from "@playwright/test";
+import type { Page, Response } from "@playwright/test";
 
 const password = process.env.HOLOTES_E2E_PASSWORD;
 if (!password) throw new Error("Missing ephemeral fixture password");
@@ -42,6 +42,236 @@ async function cleanupSession(page: Page) {
   });
   expect(logout.status()).toBe(204);
 }
+
+function browserProfile(response: Response) {
+  return (
+    response.request().method() === "GET" &&
+    new URL(response.url()).pathname === "/api/v1/profile"
+  );
+}
+
+async function adminSession(response: Response) {
+  expect(response.status()).toBe(200);
+  const profile = await response.json();
+  expect(profile.login).toBe("e2e-admin");
+  expect(
+    typeof profile.current_session_id === "string" &&
+      profile.current_session_id.trim().length > 0,
+  ).toBe(true);
+  return profile.current_session_id as string;
+}
+
+async function focusBeforeSubmit(
+  page: Page,
+  variant: "login" | "both" | "pending",
+) {
+  await page.goto("/operations");
+  const username = page.getByLabel("Логин", { exact: true });
+  const passwordInput = page.getByLabel("Пароль", { exact: true });
+  await expect(username).toBeVisible();
+  const original = await username.evaluateHandle((input) => ({
+    input,
+    secret: input.closest("form")?.querySelector("input[name=password]"),
+  }));
+  await username.fill("e2e-admin");
+  if (variant !== "login") await passwordInput.fill(fixturePassword);
+
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let status: number | undefined;
+  let delivered = false;
+  await page.route(
+    "**/api/v1/profile",
+    async (route) => {
+      const response = await route.fetch();
+      status = response.status();
+      await gate;
+      await route.fulfill({ response });
+      delivered = true;
+    },
+    { times: 1 },
+  );
+  try {
+    const request = page.waitForRequest(
+      (item) =>
+        item.method() === "GET" &&
+        new URL(item.url()).pathname === "/api/v1/profile",
+    );
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const focus = await request;
+    await expect.poll(() => status).toBe(401);
+    if (variant !== "pending") {
+      release();
+      const response = await focus.response();
+      expect(response?.status()).toBe(401);
+      await response?.finished();
+      await expect(username).toBeVisible();
+    }
+    const preserved = await original.evaluate(
+      ({ input, secret }, expected) =>
+        input instanceof HTMLInputElement &&
+        input.isConnected &&
+        input === document.querySelector("input[name=login]") &&
+        input.value === "e2e-admin" &&
+        secret instanceof HTMLInputElement &&
+        secret.isConnected &&
+        secret === document.querySelector("input[name=password]") &&
+        secret.value === expected,
+      variant === "login" ? "" : fixturePassword,
+    );
+    expect(
+      preserved,
+      "focus must preserve the original login inputs and values before submit",
+    ).toBe(true);
+    if (variant === "login") await passwordInput.fill(fixturePassword);
+
+    let posts = 0;
+    page.on("request", (item) => {
+      if (
+        item.method() === "POST" &&
+        new URL(item.url()).pathname === "/api/v1/auth/login"
+      )
+        posts++;
+    });
+    let loggedIn = false;
+    const loginResponse = page.waitForResponse((response) => {
+      if (
+        response.request().method() !== "POST" ||
+        new URL(response.url()).pathname !== "/api/v1/auth/login"
+      )
+        return false;
+      loggedIn = response.status() === 200;
+      return true;
+    });
+    const profile = page.waitForResponse(
+      (response) =>
+        loggedIn && browserProfile(response) && response.request() !== focus,
+    );
+    await page.getByRole("button", { name: "Войти", exact: true }).click();
+    expect((await loginResponse).status()).toBe(200);
+    await adminSession(await profile);
+    const nav = page.getByRole("navigation");
+    await expect(nav).toBeVisible();
+    if (variant === "pending") {
+      release();
+      await expect.poll(() => delivered || !!focus.failure()).toBe(true);
+      const late = await focus.response();
+      if (late) {
+        expect(late.status()).toBe(401);
+        await late.finished();
+      } else expect(!!focus.failure()).toBe(true);
+      await expect(nav).toBeVisible();
+      await expect(page.locator(".account")).toHaveText(
+        /^e2e-admin\s*Администратор$/,
+      );
+    }
+    expect(posts).toBe(1);
+  } finally {
+    release();
+    await original.dispose();
+  }
+}
+
+test("focus preserves login before submit and discovers another tab's session @case-identity-presubmit-focus @phase-functional", async ({
+  context,
+}) => {
+  for (const variant of ["login", "both", "pending"] as const) {
+    await test.step(variant, async () => {
+      const page = await context.newPage();
+      try {
+        await focusBeforeSubmit(page, variant);
+        await cleanupSession(page);
+      } finally {
+        await page.close();
+      }
+    });
+  }
+  const page = await context.newPage();
+  try {
+    await page.addInitScript(() => {
+      if (window !== window.top) return;
+      window.addEventListener("storage", (event) => {
+        if (event.key !== "holotes-auth-changed") return;
+        event.stopImmediatePropagation();
+        document.documentElement.dataset.authChangeSeen = "true";
+      });
+      const controlled = new Event("focus");
+      window.addEventListener("focus", (event) => {
+        if (event.target === window && event !== controlled)
+          event.stopImmediatePropagation();
+      });
+      window.addEventListener(
+        "test-focus",
+        () => window.dispatchEvent(controlled),
+        { once: true },
+      );
+    });
+    const startup = page.waitForResponse(browserProfile);
+    await page.goto("/operations");
+    expect((await startup).status()).toBe(401);
+    const username = page.getByLabel("Логин", { exact: true });
+    await expect(username).toBeVisible();
+    const checks: string[] = [];
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (
+        request.method() === "GET" &&
+        ["/api/v1/auth/status", "/api/v1/profile"].includes(path)
+      )
+        checks.push(path);
+    });
+
+    async function nextSession(tab: Page, ready = () => true) {
+      const request = await tab.waitForRequest(
+        (item) =>
+          ready() &&
+          item.method() === "GET" &&
+          new URL(item.url()).pathname === "/api/v1/profile",
+      );
+      const response = await request.response();
+      if (!response) throw new Error("Profile request failed");
+      return adminSession(response);
+    }
+
+    const other = await context.newPage();
+    await other.goto("/operations");
+    await expect(other.getByLabel("Логин", { exact: true })).toBeVisible();
+    let loggedIn = false;
+    other.on("response", (response) => {
+      if (
+        response.request().method() === "POST" &&
+        new URL(response.url()).pathname === "/api/v1/auth/login" &&
+        response.status() === 200
+      )
+        loggedIn = true;
+    });
+    const [session] = await Promise.all([
+      nextSession(other, () => loggedIn),
+      login(other),
+    ]);
+    await expect(other.getByRole("navigation")).toBeVisible();
+    await expect(page.locator("html")).toHaveAttribute(
+      "data-auth-change-seen",
+      "true",
+    );
+    await expect(username).toBeVisible();
+    expect(checks).toEqual([]);
+    const [discovered] = await Promise.all([
+      nextSession(page),
+      page.evaluate(() => window.dispatchEvent(new Event("test-focus"))),
+    ]);
+    expect(discovered === session).toBe(true);
+    await expect(page.getByRole("navigation")).toBeVisible();
+    await expect(page.locator(".account")).toHaveText(
+      /^e2e-admin\s*Администратор$/,
+    );
+    await expect(username).toHaveCount(0);
+  } finally {
+    await page.close();
+  }
+});
 
 for (const valid of [true, false]) {
   test(`focus during ${valid ? "successful" : "failed"} login @case-identity-focus-${valid ? "success" : "failure"} @phase-functional`, async ({

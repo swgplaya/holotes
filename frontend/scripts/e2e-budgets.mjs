@@ -305,7 +305,7 @@ group(
 group(
   "functional",
   "temporal",
-  "identity-focus-success identity-focus-failure identity-profile-focus identity-replaced-session identity-mobile rules-late-accepted jobs-post-408 jobs-post-409 jobs-post-429 jobs-post-503 jobs-poll-404 jobs-poll-429 jobs-poll-503 jobs-poll-deadline jobs-poll-timeout jobs-late-401 jobs-late-202 jobs-stale-profile jobs-navigation-cancel clear-late-accepted clear-session-switch-scope clear-session-switch-csrf clear-session-switch-poll c2-readiness c2-readiness-negative",
+  "identity-presubmit-focus identity-focus-success identity-focus-failure identity-profile-focus identity-replaced-session identity-mobile rules-late-accepted jobs-post-408 jobs-post-409 jobs-post-429 jobs-post-503 jobs-poll-404 jobs-poll-429 jobs-poll-503 jobs-poll-deadline jobs-poll-timeout jobs-late-401 jobs-late-202 jobs-stale-profile jobs-navigation-cancel clear-late-accepted clear-session-switch-scope clear-session-switch-csrf clear-session-switch-poll c2-readiness c2-readiness-negative",
 );
 group(
   "functional",
