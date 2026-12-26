@@ -61,6 +61,812 @@ async function adminSession(response: Response) {
   return profile.current_session_id as string;
 }
 
+function barrier() {
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { waiting, release };
+}
+
+async function logoutDuringFocus(page: Page, stage: "csrf" | "logout") {
+  await page.goto("/operations");
+  await login(page);
+  const nav = page.getByRole("navigation");
+  await expect(nav).toBeVisible();
+  const peer = await page.context().newPage();
+  await peer.goto("/operations");
+  await expect(peer.getByRole("navigation")).toBeVisible();
+  const signals = await peer.evaluateHandle(() => {
+    const events: string[] = [];
+    window.addEventListener("storage", (event) => {
+      if (event.key === "holotes-auth-changed") events.push(event.key);
+    });
+    return events;
+  });
+  let posts = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/auth/logout"))
+      posts++;
+  });
+  const gate = barrier();
+  let status: number | undefined;
+  await page.route(
+    `**/api/v1/auth/${stage}`,
+    async (route) => {
+      const response = await route.fetch();
+      status = response.status();
+      await gate.waiting;
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  try {
+    const original = await nav.evaluateHandle((node) => node);
+    await page.getByRole("button", { name: "Выйти", exact: true }).click();
+    await expect.poll(() => status).toBe(stage === "csrf" ? 200 : 204);
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect
+      .poll(() => original.evaluate((node) => node.isConnected))
+      .toBe(false);
+  } finally {
+    gate.release();
+  }
+  await expect.poll(() => posts).toBe(1);
+  await expect(page.getByLabel("Логин", { exact: true })).toBeVisible();
+  expect((await page.request.get("/api/v1/profile")).status()).toBe(401);
+  await expect.poll(() => signals.evaluate((events) => events.length)).toBe(1);
+  await expect(peer.getByLabel("Логин", { exact: true })).toBeVisible();
+  expect(posts).toBe(1);
+  expect(await signals.evaluate((events) => events.length)).toBe(1);
+}
+
+test("focus during logout CSRF preserves the exit @case-identity-logout-csrf @phase-functional", async ({
+  page,
+}) => {
+  await logoutDuringFocus(page, "csrf");
+});
+
+test("focus before logout 204 delivery still informs the peer @case-identity-logout-204 @phase-functional", async ({
+  page,
+}) => {
+  await logoutDuringFocus(page, "logout");
+});
+
+const rotationLogin = "identity-sessions";
+
+async function sessionId(page: Page) {
+  const response = await page.request.get("/api/v1/profile");
+  expect(response.status()).toBe(200);
+  const profile = await response.json();
+  expect(profile.login).toBe(rotationLogin);
+  const id: unknown = profile.current_session_id;
+  if (typeof id !== "string" || !id.trim())
+    throw new Error("Missing session ID");
+  return id;
+}
+
+async function startSession(page: Page) {
+  await page.goto("/operations");
+  await login(page, rotationLogin);
+  await expect(page.getByRole("navigation")).toBeVisible();
+  return sessionId(page);
+}
+
+async function leaveSettings(page: Page) {
+  await page.getByRole("link", { name: "Операции", exact: true }).click();
+  await expect(
+    page.getByRole("heading", { name: "Операции", exact: true }),
+  ).toBeVisible();
+}
+
+async function openSettings(page: Page) {
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (item) =>
+        item.request().method() === "GET" &&
+        new URL(item.url()).pathname === "/api/v1/sessions",
+    ),
+    page.getByRole("link", { name: "Настройки" }).click(),
+  ]);
+  expect(await response.finished()).toBeNull();
+  return response;
+}
+
+async function rotatePassword(page: Page, initial: string) {
+  const next = fixturePassword + "-new";
+  await page.getByLabel("Текущий пароль").fill(fixturePassword);
+  await page.getByLabel("Новый пароль", { exact: true }).fill(next);
+  await page.getByLabel("Повторите пароль").fill(next);
+  const submit = page.getByRole("button", { name: "Сменить пароль" });
+  const [changed, profile] = await Promise.all([
+    page.waitForResponse(
+      (response) =>
+        response.request().method() === "POST" &&
+        response.url().endsWith("/api/v1/profile/password"),
+    ),
+    page.waitForResponse(browserProfile),
+    submit.click(),
+  ]);
+  expect(changed.status()).toBe(204);
+  expect(profile.status()).toBe(200);
+  await expect(page.getByText("Пароль изменён", { exact: true })).toBeVisible();
+  await expect(submit).toBeEnabled();
+  const current = await sessionId(page);
+  expect(current).not.toBe(initial);
+  expect(await profile.json()).toMatchObject({
+    login: rotationLogin,
+    current_session_id: current,
+  });
+  const sessions = await page.request.get("/api/v1/sessions");
+  expect(sessions.status()).toBe(200);
+  expect(await sessions.json()).toMatchObject([{ id: current, current: true }]);
+  return current;
+}
+
+async function watchWindow(page: Page) {
+  const events = await page.evaluateHandle(() => {
+    const seen: string[] = [];
+    for (const type of ["focus", "storage"])
+      window.addEventListener(type, () => seen.push(type));
+    return seen;
+  });
+  // A new document destroys the handle. Focus/storage can silently repair A → B.
+  return async () => expect(await events.evaluate((seen) => seen)).toEqual([]);
+}
+
+async function revisitAfterRotation(page: Page, unauthorized: boolean) {
+  const initial = await startSession(page);
+  expect((await openSettings(page)).status()).toBe(200);
+  const unchanged = await watchWindow(page);
+  const current = await rotatePassword(page, initial);
+  await leaveSettings(page);
+  if (unauthorized) {
+    await page.route(
+      "**/api/v1/sessions",
+      (route) => route.fulfill({ status: 401, json: { code: "session" } }),
+      { times: 1 },
+    );
+  }
+  const response = await openSettings(page);
+  await unchanged();
+  if (unauthorized) {
+    expect(response.status()).toBe(401);
+    await expect(page.getByLabel("Логин", { exact: true })).toBeVisible();
+    await expect(page.getByRole("navigation")).toHaveCount(0);
+    await expect(page.getByLabel("Текущий пароль")).toHaveCount(0);
+  } else {
+    expect(response.status()).toBe(200);
+    expect(await response.json()).toMatchObject([
+      { id: current, current: true },
+    ]);
+    await expect(page.getByText("1 активный сеанс")).toBeVisible();
+    await expect(page.locator("tbody tr")).toHaveCount(1);
+    await expect(
+      page.getByRole("cell", { name: "Текущий сеанс" }),
+    ).toBeVisible();
+    await expect(page.getByRole("button", { name: "Отозвать" })).toHaveCount(0);
+  }
+  await unchanged();
+}
+
+test("settings show the rotated session after SPA navigation @case-identity-password-list @phase-functional", async ({
+  page,
+}) => {
+  await revisitAfterRotation(page, false);
+});
+
+test("current 401 after password rotation closes access @case-identity-password-current @phase-functional", async ({
+  page,
+}) => {
+  await revisitAfterRotation(page, true);
+});
+
+test("late DELETE 401 cannot close the rotated session @case-identity-password-stale @phase-functional", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const device = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+  const gate = barrier();
+  try {
+    const target = await startSession(await device.newPage());
+    const initial = await startSession(page);
+    expect(target).not.toBe(initial);
+    const sessions = await openSettings(page);
+    expect(sessions.status()).toBe(200);
+    expect(await sessions.json()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: initial, current: true }),
+        expect.objectContaining({ id: target, current: false }),
+      ]),
+    );
+    const unchanged = await watchWindow(page);
+    const path = `/api/v1/sessions/${target}`;
+    let entered = false;
+    await page.route(
+      `**${path}`,
+      async (route) => {
+        entered = route.request().method() === "DELETE";
+        await gate.waiting;
+        await route.fulfill({ status: 401, json: { code: "session" } });
+      },
+      { times: 1 },
+    );
+    await page.getByRole("button", { name: "Отозвать" }).click();
+    await expect.poll(() => entered).toBe(true);
+    // Remount the form while the previous Profile is still awaiting DELETE.
+    await leaveSettings(page);
+    expect((await openSettings(page)).status()).toBe(200);
+    const current = await rotatePassword(page, initial);
+    const late = page.waitForResponse((response) =>
+      response.url().endsWith(path),
+    );
+    gate.release();
+    const response = await late;
+    expect(response.status()).toBe(401);
+    expect(await response.finished()).toBeNull();
+    expect(await sessionId(page)).toBe(current);
+    await unchanged();
+    await expect(page.getByRole("navigation")).toBeVisible();
+    await expect(page.locator(".account")).toContainText(rotationLogin);
+    await expect(page.getByLabel("Логин", { exact: true })).toHaveCount(0);
+  } finally {
+    gate.release();
+    await device.close();
+  }
+});
+
+type RotationTrigger = "focus" | "storage";
+
+async function triggerCheck(page: Page, trigger: RotationTrigger) {
+  await page.evaluate((type) => {
+    window.dispatchEvent(
+      type === "focus"
+        ? new Event("focus")
+        : new StorageEvent("storage", { key: "holotes-auth-changed" }),
+    );
+  }, trigger);
+}
+
+async function submitRotation(page: Page) {
+  await page.getByLabel("Текущий пароль").fill(fixturePassword);
+  const next = fixturePassword + "-new";
+  await page.getByLabel("Новый пароль", { exact: true }).fill(next);
+  await page.getByLabel("Повторите пароль").fill(next);
+  await page.getByRole("button", { name: "Сменить пароль" }).click();
+}
+
+// Buffer exactly one GET before returning its JSON to the application.
+// Even aborting fetch cannot discard a body already read by the browser.
+async function holdProfile(page: Page) {
+  return page.evaluateHandle(() => {
+    const original = window.fetch;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let buffered = false;
+    let consumed = false;
+    window.fetch = async (input, init) => {
+      if (input !== "/api/v1/profile" || (init?.method ?? "GET") !== "GET")
+        return original(input, init);
+      window.fetch = original;
+      const response = await original(input, init);
+      const body = await response.json();
+      response.json = async () => {
+        buffered = true;
+        await gate;
+        consumed = true;
+        return body;
+      };
+      return response;
+    };
+    return { release, buffered: () => buffered, consumed: () => consumed };
+  });
+}
+
+function passwordResponse(page: Page) {
+  return page.waitForResponse(
+    (item) =>
+      item.request().method() === "POST" &&
+      item.url().endsWith("/api/v1/profile/password"),
+  );
+}
+
+async function checkSessionList(page: Page, id: string) {
+  const response = await page.request.get("/api/v1/sessions");
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toMatchObject([{ id, current: true }]);
+  await expect(page.getByText("1 активный сеанс")).toBeVisible();
+  await expect(page.getByRole("cell", { name: "Текущий сеанс" })).toBeVisible();
+}
+
+// Model only client state. A successful sessions response must not repair
+// a stale render by independently reporting a second 401.
+async function deniedBeforeProfile(
+  page: Page,
+  trigger: RotationTrigger,
+  replace: boolean,
+) {
+  const post = barrier();
+  let session = "A";
+  let posts = 0;
+  await page.route("**/api/v1/**", async (route) => {
+    const path = new URL(route.request().url()).pathname;
+    switch (path) {
+      case "/api/v1/auth/status":
+        return route.fulfill({ json: { initialized: true } });
+      case "/api/v1/auth/csrf":
+        return route.fulfill({ json: { csrf_token: "fixture" } });
+      case "/api/v1/profile":
+        return route.fulfill({
+          json: {
+            id: session,
+            login: `fixture-${session}`,
+            current_session_id: session,
+            company_name: "Fixture",
+            role: "viewer",
+            locale: "ru",
+            permissions: ["manage_profile"],
+          },
+        });
+      case "/api/v1/sessions":
+        return route.fulfill({
+          json: [
+            { id: session, current: true, last_seen_at: 1, expires_at: 2 },
+          ],
+        });
+      case "/api/v1/profile/password":
+        expect(route.request().method()).toBe("POST");
+        posts++;
+        await post.waiting;
+        return route.fulfill({ status: 401, json: { code: "session" } });
+      default:
+        return route.abort();
+    }
+  });
+  await page.goto("/settings");
+  const account = page.locator(".account");
+  const current = page.getByRole("cell", { name: "Текущий сеанс" });
+  await expect(account).toContainText("fixture-A");
+  await expect(current).toBeVisible();
+  const state = await page.evaluateHandle(() => {
+    const events: string[] = [];
+    for (const type of ["focus", "storage"])
+      window.addEventListener(type, () => events.push(type));
+    let denied = false;
+    const original = window.fetch;
+    window.fetch = async (input, init) => {
+      const response = await original(input, init);
+      if (input === "/api/v1/profile/password" && response.status === 401) {
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const body = await json();
+          // Let request(), write() and changePassword() drain their microtasks.
+          requestAnimationFrame(() => {
+            denied = true;
+          });
+          return body;
+        };
+      }
+      return response;
+    };
+    return { events, denied: () => denied };
+  });
+  const held = await holdProfile(page);
+  try {
+    await submitRotation(page);
+    await expect.poll(() => posts).toBe(1);
+    const [profile] = await Promise.all([
+      page.waitForResponse(browserProfile),
+      triggerCheck(page, trigger),
+    ]);
+    expect(await profile.json()).toMatchObject({ current_session_id: "A" });
+    await expect.poll(() => held.evaluate((g) => g.buffered())).toBe(true);
+    const nav = page.getByRole("navigation");
+    await expect(nav).toHaveCount(0);
+    const restored = await page.evaluateHandle(() => {
+      let seen = false;
+      const observer = new MutationObserver(() => {
+        if (
+          document.querySelector(".account")?.textContent?.includes("fixture-A")
+        )
+          seen = true;
+      });
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      });
+      return () => {
+        observer.disconnect();
+        return seen;
+      };
+    });
+    if (replace) {
+      session = "C";
+      await triggerCheck(page, trigger);
+      await expect(account).toContainText("fixture-C");
+      await expect(current).toBeVisible();
+    }
+    const response = passwordResponse(page);
+    post.release();
+    expect((await response).status()).toBe(401);
+    await expect.poll(() => state.evaluate((s) => s.denied())).toBe(true);
+    expect(await held.evaluate((g) => g.consumed())).toBe(false);
+    await held.evaluate((g) => g.release());
+    await expect.poll(() => held.evaluate((g) => g.consumed())).toBe(true);
+    const login = page.getByLabel("Логин", { exact: true });
+    await expect(login.or(nav)).toBeVisible();
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ),
+    );
+    expect(await state.evaluate((s) => s.events)).toEqual(
+      replace ? [trigger, trigger] : [trigger],
+    );
+    expect(posts).toBe(1);
+    expect(
+      await restored.evaluate((seen) => seen()),
+      "late GET A restored the rejected profile",
+    ).toBe(false);
+    if (replace) {
+      await expect(account).toContainText("fixture-C");
+      await expect(login).toHaveCount(0);
+    } else {
+      await expect(account).toHaveCount(0);
+      await expect(nav).toHaveCount(0);
+      await expect(login).toBeVisible();
+    }
+  } finally {
+    post.release();
+    await held.evaluate((g) => g.release());
+  }
+}
+
+for (const trigger of ["focus", "storage"] as const) {
+  for (const target of ["login", "replacement"] as const) {
+    test(`password 401 before delayed ${trigger} profile preserves ${target} @case-identity-recheck-${trigger}-${target} @phase-functional`, async ({
+      page,
+    }) => {
+      await deniedBeforeProfile(page, trigger, target === "replacement");
+    });
+  }
+
+  test(`late profile A after rotation during ${trigger} cannot reactivate A @case-identity-rotate-${trigger}-late @phase-functional`, async ({
+    page,
+    browser,
+    baseURL,
+  }) => {
+    const device = await browser.newContext({
+      baseURL,
+      ignoreHTTPSErrors: true,
+    });
+    const revoke = barrier();
+    const post = barrier();
+    try {
+      const target = await startSession(await device.newPage());
+      const a = await startSession(page);
+      expect(target).not.toBe(a);
+      expect((await openSettings(page)).status()).toBe(200);
+      const path = `/api/v1/sessions/${target}`;
+      let deleting = false;
+      await page.route(`**${path}`, async (route) => {
+        deleting = route.request().method() === "DELETE";
+        await revoke.waiting;
+        await route.fulfill({ status: 401, json: { code: "session" } });
+      });
+      await page.getByRole("button", { name: "Отозвать" }).click();
+      await expect.poll(() => deleting).toBe(true);
+      await leaveSettings(page);
+      expect((await openSettings(page)).status()).toBe(200);
+      let pending = false;
+      await page.route("**/api/v1/profile/password", async (route) => {
+        pending = route.request().method() === "POST";
+        await post.waiting;
+        await route.continue();
+      });
+      await submitRotation(page);
+      await expect.poll(() => pending).toBe(true);
+      const held = await holdProfile(page);
+      try {
+        const [profile] = await Promise.all([
+          page.waitForResponse(browserProfile),
+          triggerCheck(page, trigger),
+        ]);
+        expect(profile.status()).toBe(200);
+        expect(await profile.json()).toMatchObject({
+          login: rotationLogin,
+          current_session_id: a,
+        });
+        await expect.poll(() => held.evaluate((g) => g.buffered())).toBe(true);
+        await expect(page.getByRole("navigation")).toHaveCount(0);
+        const changed = passwordResponse(page);
+        post.release();
+        const response = await changed;
+        expect(response.status()).toBe(204);
+        expect(await response.finished()).toBeNull();
+        const b = await sessionId(page);
+        expect(b).not.toBe(a);
+        await held.evaluate((g) => g.release());
+        await expect.poll(() => held.evaluate((g) => g.consumed())).toBe(true);
+        await checkSessionList(page, b);
+        // Only a restored A will accept this old DELETE failure.
+        const late = page.waitForResponse((item) => item.url().endsWith(path));
+        revoke.release();
+        const denied = await late;
+        expect(denied.status()).toBe(401);
+        expect(await denied.finished()).toBeNull();
+        expect(await sessionId(page)).toBe(b);
+        await expect(page.getByRole("navigation")).toBeVisible();
+        await expect(page.locator(".account")).toContainText(rotationLogin);
+        await expect(page.getByLabel("Логин", { exact: true })).toHaveCount(0);
+      } finally {
+        await held.evaluate((g) => g.release());
+      }
+    } finally {
+      post.release();
+      revoke.release();
+      await device.close();
+    }
+  });
+
+  test(`password POST 401 after ${trigger} confirms A closes access @case-identity-rotate-${trigger}-denied @phase-functional`, async ({
+    page,
+  }) => {
+    const a = await startSession(page);
+    expect((await openSettings(page)).status()).toBe(200);
+    const post = barrier();
+    let pending = false;
+    await page.route("**/api/v1/profile/password", async (route) => {
+      pending = route.request().method() === "POST";
+      await post.waiting;
+      await route.fulfill({ status: 401, json: { code: "session" } });
+    });
+    try {
+      await submitRotation(page);
+      await expect.poll(() => pending).toBe(true);
+      const [profile, list] = await Promise.all([
+        page.waitForResponse(browserProfile),
+        page.waitForResponse("**/api/v1/sessions"),
+        triggerCheck(page, trigger),
+      ]);
+      expect(profile.status()).toBe(200);
+      expect(await profile.json()).toMatchObject({
+        login: rotationLogin,
+        current_session_id: a,
+      });
+      expect(await list.json()).toMatchObject([{ id: a, current: true }]);
+      await checkSessionList(page, a);
+      const changed = passwordResponse(page);
+      post.release();
+      const response = await changed;
+      expect(response.status()).toBe(401);
+      expect(await response.finished()).toBeNull();
+      await expect(page.getByLabel("Логин", { exact: true })).toBeVisible();
+      await expect(page.getByRole("navigation")).toHaveCount(0);
+      await expect(page.getByLabel("Текущий пароль")).toHaveCount(0);
+    } finally {
+      post.release();
+    }
+  });
+
+  for (const result of ["new", "error"] as const) {
+    test(`confirmed C survives late rotation GET ${result} after ${trigger} @case-identity-rotate-${trigger}-${result} @phase-functional`, async ({
+      page,
+    }) => {
+      const a = await startSession(page);
+      expect((await openSettings(page)).status()).toBe(200);
+      if (result === "error") {
+        await page.route(
+          "**/api/v1/profile",
+          (route) => route.fulfill({ status: 401, json: { code: "session" } }),
+          { times: 1 },
+        );
+      }
+      const held = await holdProfile(page);
+      try {
+        const [changed, profile] = await Promise.all([
+          passwordResponse(page),
+          page.waitForResponse(browserProfile),
+          submitRotation(page),
+        ]);
+        expect(changed.status()).toBe(204);
+        const b = await sessionId(page);
+        expect(b).not.toBe(a);
+        expect(profile.status()).toBe(result === "new" ? 200 : 401);
+        if (result === "new")
+          expect(await profile.json()).toMatchObject({
+            login: rotationLogin,
+            current_session_id: b,
+          });
+        await expect.poll(() => held.evaluate((g) => g.buffered())).toBe(true);
+
+        // Replace the cookie without triggering an extra window event.
+        const csrf = await page.request.get("/api/v1/auth/csrf");
+        expect(csrf.status()).toBe(200);
+        const signedIn = await page.request.post("/api/v1/auth/login", {
+          headers: {
+            origin: new URL(page.url()).origin,
+            "x-csrf-token": (await csrf.json()).csrf_token,
+          },
+          data: { login: "e2e-admin", password: fixturePassword },
+        });
+        expect(signedIn.status()).toBe(200);
+        const [confirmed] = await Promise.all([
+          page.waitForResponse(browserProfile),
+          triggerCheck(page, trigger),
+        ]);
+        const c = await adminSession(confirmed);
+        expect([a, b]).not.toContain(c);
+        await expect(page.locator(".account")).toContainText("e2e-admin");
+        await expect(
+          page.getByRole("cell", { name: "Текущий сеанс" }),
+        ).toBeVisible();
+        await held.evaluate((g) => g.release());
+        await expect.poll(() => held.evaluate((g) => g.consumed())).toBe(true);
+        const current = await page.request.get("/api/v1/profile");
+        expect(current.status()).toBe(200);
+        expect(await current.json()).toMatchObject({
+          login: "e2e-admin",
+          current_session_id: c,
+        });
+        await leaveSettings(page);
+        const list = await openSettings(page);
+        expect(list.status()).toBe(200);
+        expect(await list.json()).toContainEqual(
+          expect.objectContaining({ id: c, current: true }),
+        );
+        await expect(
+          page.getByRole("cell", { name: "Текущий сеанс" }),
+        ).toBeVisible();
+        await expect(page.locator(".account")).toContainText("e2e-admin");
+        await expect(page.getByLabel("Логин", { exact: true })).toHaveCount(0);
+      } finally {
+        await held.evaluate((g) => g.release());
+      }
+    });
+  }
+}
+
+async function revokeDuringChange(
+  page: Page,
+  device: Page,
+  variant: "focus" | "stale" | "current",
+) {
+  const name = variant === "stale" ? "identity-race-old" : "identity-sessions";
+  for (const tab of [page, device]) {
+    await tab.goto("/operations");
+    await login(tab, name);
+    await expect(tab.getByRole("navigation")).toBeVisible();
+  }
+  const profile = async (tab: Page) => {
+    const response = await tab.request.get("/api/v1/profile");
+    expect(response.status()).toBe(200);
+    return response.json();
+  };
+  const initial = await profile(page);
+  const target = await profile(device);
+  expect(initial.login).toBe(name);
+  expect(target.login).toBe(name);
+  expect(initial.current_session_id).not.toBe(target.current_session_id);
+  await page.getByRole("link", { name: "Настройки" }).click();
+  const two = page.getByText("2 активных сеанса");
+  await expect(two).toBeVisible();
+  const path = `/api/v1/sessions/${target.current_session_id}`;
+  const gate = barrier();
+  let entered = false;
+  await page.route(
+    `**${path}`,
+    async (route) => {
+      expect(route.request().method()).toBe("DELETE");
+      entered = true;
+      await gate.waiting;
+      if (variant === "focus") await route.continue();
+      else await route.fulfill({ status: 401, json: { code: "session" } });
+    },
+    { times: 1 },
+  );
+  const result = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === path,
+  );
+  const loginField = page.getByLabel("Логин", { exact: true });
+  const account = page.locator(".account");
+  let replacement: string | undefined;
+  try {
+    await page.getByRole("button", { name: "Отозвать" }).click();
+    await expect.poll(() => entered).toBe(true);
+    if (variant === "focus") {
+      const refreshed = page.waitForResponse(
+        (response) =>
+          response.url().endsWith("/api/v1/sessions") &&
+          response.request().method() === "GET",
+      );
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const response = await refreshed;
+      expect(response.status()).toBe(200);
+      expect(await response.json()).toHaveLength(2);
+      await expect(two).toBeVisible();
+    } else if (variant === "stale") {
+      const peer = await page.context().newPage();
+      await peer.goto("/operations");
+      await peer.getByRole("button", { name: "Выйти", exact: true }).click();
+      await expect(loginField).toBeVisible();
+      await login(peer, "identity-race-new");
+      await expect(account).toContainText("identity-race-new");
+      const next = await profile(page);
+      expect(next.login).toBe("identity-race-new");
+      replacement = next.current_session_id;
+      expect(replacement).toBeTruthy();
+      expect(replacement).not.toBe(initial.current_session_id);
+    }
+  } finally {
+    gate.release();
+  }
+  const response = await result;
+  expect(response.status()).toBe(variant === "focus" ? 204 : 401);
+  expect(await response.finished()).toBeNull();
+  if (variant === "focus") {
+    const remaining = await page.request.get("/api/v1/sessions");
+    expect(remaining.status()).toBe(200);
+    expect(await remaining.json()).toMatchObject([
+      { id: initial.current_session_id, current: true },
+    ]);
+    await expect(page.getByText("1 активный сеанс")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Отозвать" })).toHaveCount(0);
+  } else if (variant === "current") {
+    await expect(loginField).toBeVisible();
+    await expect(page.getByRole("navigation")).toHaveCount(0);
+  } else {
+    expect((await profile(page)).current_session_id).toBe(replacement);
+    await expect(page.getByRole("navigation")).toBeVisible();
+    await expect(account).toContainText("identity-race-new");
+    await expect(loginField).toHaveCount(0);
+  }
+}
+
+test("session revocation with focus during DELETE @case-identity-revoke-focus @phase-functional", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const device = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+  try {
+    await revokeDuringChange(page, await device.newPage(), "focus");
+  } finally {
+    await device.close();
+  }
+});
+
+test("session revocation with stale 401 @case-identity-revoke-stale @phase-functional", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const device = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+  try {
+    await revokeDuringChange(page, await device.newPage(), "stale");
+  } finally {
+    await device.close();
+  }
+});
+
+test("session revocation with current 401 @case-identity-revoke-current @phase-functional", async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  const device = await browser.newContext({ baseURL, ignoreHTTPSErrors: true });
+  try {
+    await revokeDuringChange(page, await device.newPage(), "current");
+  } finally {
+    await device.close();
+  }
+});
+
 async function focusBeforeSubmit(
   page: Page,
   variant: "login" | "both" | "pending",
@@ -1051,13 +1857,22 @@ test("Russian shell, reload, two devices, secure cookie and logout @case-identit
       await expect(
         secondPage.getByRole("heading", { name: "Операции" }),
       ).toBeVisible();
-      const sessionsResponse = page.waitForResponse(
-        (response) =>
-          new URL(response.url()).pathname === "/api/v1/sessions" &&
-          response.request().method() === "GET",
-      );
-      await navigation.getByRole("link", { name: "Настройки" }).click();
-      const sessions = await sessionsResponse;
+      const [sessionsRequest] = await Promise.all([
+        page.waitForRequest(
+          (request) =>
+            new URL(request.url()).pathname === "/api/v1/sessions" &&
+            request.method() === "GET",
+        ),
+        (async () => {
+          await navigation.getByRole("link", { name: "Настройки" }).click();
+          await expect(page).toHaveURL(/\/settings$/);
+          await expect(
+            page.getByRole("heading", { name: "Настройки", exact: true }),
+          ).toBeVisible();
+        })(),
+      ]);
+      const sessions = await sessionsRequest.response();
+      if (!sessions) throw new Error("Sessions request failed");
       expect(sessions.status()).toBe(200);
       const entries = (await sessions.json()) as {
         id: string;

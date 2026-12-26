@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 swgplaya
 
 import { randomUUID } from "node:crypto";
-import { type Page } from "@playwright/test";
+import { type APIResponse, type Page, type Route } from "@playwright/test";
 import { expect, test } from "./scenario";
 
 const password = process.env.HOLOTES_E2E_PASSWORD;
@@ -391,6 +391,7 @@ for (const phase of ["scope", "csrf", "poll"] as const) {
     page,
     context,
   }) => {
+    const remaining = clearWindow();
     const release = deferred();
     let failed = false;
     try {
@@ -410,7 +411,7 @@ for (const phase of ["scope", "csrf", "poll"] as const) {
       expect(created.status()).toBe(201);
       await imports(page);
       const entered = deferred();
-      let captured = false;
+      let captured: { route: Route; response?: APIResponse } | undefined;
       const pattern =
         phase === "scope"
           ? "**/api/v1/transactions/clear-scope"
@@ -422,22 +423,40 @@ for (const phase of ["scope", "csrf", "poll"] as const) {
           await route.continue();
           return;
         }
-        captured = true;
-        const response = await route.fetch();
+        captured = { route };
         entered.resolve();
         await release.promise;
+        const { response } = captured;
+        if (!response) {
+          await route.abort();
+          return;
+        }
         try {
           await route.fulfill({ response });
         } catch {
           /* Session change aborts outstanding work. */
         }
       });
-      if (phase === "scope")
+      let acceptedId: string | undefined;
+      if (phase === "poll") {
+        acceptedId = await acceptedClear(page, remaining, () => confirm(page));
+        expect(acceptedId).toBeTruthy();
+      } else if (phase === "scope")
         await page
           .getByRole("button", { name: "Очистить банковские данные" })
           .click();
       else await confirm(page);
       await entered.promise;
+      if (!captured) throw new Error("Missing intercepted clear request");
+      if (phase === "poll") {
+        const request = captured.route.request();
+        expect(request.method()).toBe("GET");
+        expect(new URL(request.url()).pathname).toBe(
+          `/api/v1/transactions/clear-jobs/${acceptedId}`,
+        );
+      }
+      // Fetch in the test so a transport error fails the waiting step directly.
+      captured.response = await captured.route.fetch();
       const second = await context.newPage();
       await second.goto("/import");
       await second.getByRole("button", { name: "Выйти", exact: true }).click();

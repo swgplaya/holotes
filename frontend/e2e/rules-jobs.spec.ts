@@ -241,16 +241,62 @@ test("real backend: lost accepted response and same-user re-login reuse the key 
       .filter({ hasText: "Результат постановки неизвестен" }),
   ).toBeVisible();
   expect((await intent(page))?.key).toBe(keys[0]);
-  const oldSession = (await current(page)).current_session_id;
+  const previous = await current(page);
+  const oldSession = previous.current_session_id;
+  expect(oldSession).toBeTruthy();
   const second = await context.newPage();
   await second.goto("/rules");
-  await second.getByRole("button", { name: "Выйти", exact: true }).click();
+  const isLogin = (request: Request) =>
+    request.method() === "POST" &&
+    new URL(request.url()).pathname === "/api/v1/auth/login";
+  let loginPosts = 0;
+  let firstLogin: Request | undefined;
+  let authenticated = false;
+  second.on("request", (request) => {
+    if (!isLogin(request)) return;
+    loginPosts++;
+    firstLogin ??= request;
+  });
+  second.on("response", (response) => {
+    if (response.request() === firstLogin && response.status() === 200)
+      authenticated = true;
+  });
+  const [logout] = await Promise.all([
+    second.waitForRequest(
+      (request) =>
+        request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/v1/auth/logout",
+    ),
+    second.getByRole("button", { name: "Выйти", exact: true }).click(),
+  ]);
+  expect((await logout.response())?.status()).toBe(204);
   await second
     .getByLabel("Логин", { exact: true })
     .fill(rulesState.scenarioUser);
   await second.getByLabel("Пароль", { exact: true }).fill(password!);
-  await second.getByRole("button", { name: "Войти", exact: true }).click();
+  expect(loginPosts).toBe(0);
+  const [profileRequest] = await Promise.all([
+    second.waitForRequest(
+      (request) =>
+        authenticated &&
+        request.method() === "GET" &&
+        new URL(request.url()).pathname === "/api/v1/profile",
+    ),
+    second.waitForRequest(isLogin).then(async (request) => {
+      expect((await request.response())?.status()).toBe(200);
+    }),
+    second.getByRole("button", { name: "Войти", exact: true }).click(),
+  ]);
+  const profileResponse = await profileRequest.response();
+  if (!profileResponse) throw new Error("Re-login profile request failed");
+  expect(profileResponse.status()).toBe(200);
+  const profile = await profileResponse.json();
+  expect(profile.id).toBe(previous.id);
+  expect(profile.login).toBe(rulesState.scenarioUser);
+  expect(profile.current_session_id).toBeTruthy();
+  expect(profile.current_session_id).not.toBe(oldSession);
   await expect(second.getByRole("navigation")).toBeVisible();
+  expect(loginPosts).toBe(1);
   await pollProfile(
     async (ms) => (await current(second, ms)).current_session_id,
   ).not.toBe(oldSession);
@@ -260,6 +306,7 @@ test("real backend: lost accepted response and same-user re-login reuse the key 
   await pollProfile(async (ms) => (await intent(page, ms))?.id).toBe(serverId);
   expect(keys).toHaveLength(2);
   expect(keys[0]).toBe(keys[1]);
+  expect(loginPosts).toBe(1);
 });
 
 test("real backend: two tabs share one idempotent job @case-jobs-two-tabs @phase-functional", async ({

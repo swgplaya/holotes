@@ -284,7 +284,24 @@ function group(phase, kind, ids, body = "test") {
 }
 group("setup", "prerequisite", "setup");
 group("auth-prep", "prerequisite", "auth-prep");
+group(
+  "functional",
+  "temporal",
+  "identity-password-list identity-password-stale identity-password-current",
+);
+group(
+  "functional",
+  "temporal",
+  "identity-rotate-focus-late identity-rotate-focus-denied identity-rotate-focus-new identity-rotate-focus-error " +
+    "identity-rotate-storage-late identity-rotate-storage-denied identity-rotate-storage-new identity-rotate-storage-error",
+);
 group("functional", "baseline", "identity-visual", "visual");
+group(
+  "functional",
+  "temporal",
+  "identity-recheck-focus-login identity-recheck-focus-replacement " +
+    "identity-recheck-storage-login identity-recheck-storage-replacement",
+);
 group(
   "functional",
   "baseline",
@@ -305,7 +322,7 @@ group(
 group(
   "functional",
   "temporal",
-  "identity-presubmit-focus identity-focus-success identity-focus-failure identity-profile-focus identity-replaced-session identity-mobile rules-late-accepted jobs-post-408 jobs-post-409 jobs-post-429 jobs-post-503 jobs-poll-404 jobs-poll-429 jobs-poll-503 jobs-poll-deadline jobs-poll-timeout jobs-late-401 jobs-late-202 jobs-stale-profile jobs-navigation-cancel clear-late-accepted clear-session-switch-scope clear-session-switch-csrf clear-session-switch-poll c2-readiness c2-readiness-negative",
+  "identity-presubmit-focus identity-focus-success identity-focus-failure identity-profile-focus identity-replaced-session identity-logout-csrf identity-logout-204 identity-revoke-focus identity-revoke-stale identity-revoke-current identity-mobile rules-late-accepted jobs-post-408 jobs-post-409 jobs-post-429 jobs-post-503 jobs-poll-404 jobs-poll-429 jobs-poll-503 jobs-poll-deadline jobs-poll-timeout jobs-late-401 jobs-late-202 jobs-stale-profile jobs-navigation-cancel clear-late-accepted clear-session-switch-scope clear-session-switch-csrf clear-session-switch-poll c2-readiness c2-readiness-negative",
 );
 group(
   "functional",

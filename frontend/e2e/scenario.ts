@@ -2270,13 +2270,22 @@ export const test = base.extend<{
         throw new Error("A database is already bound to the scenario fixture");
       activeHandle = Object.freeze(handle);
       scenarioOwner.barrier = barrier && ruleJobBarrier(barrier, generation);
-      const accounts = hasCase("identity-replaced-session")
-        ? ["identity-race-old", "identity-race-new"]
-        : hasCase("identity-two-devices")
-          ? ["identity-sessions"]
-          : hasCase("clear-session-switch-poll")
-            ? ["clear-late-poll"]
-            : [];
+      const accounts =
+        hasCase("identity-replaced-session") || hasCase("identity-revoke-stale")
+          ? ["identity-race-old", "identity-race-new"]
+          : hasCase("identity-two-devices") ||
+              hasCase("identity-password-list") ||
+              hasCase("identity-password-stale") ||
+              hasCase("identity-password-current") ||
+              info.tags.some((tag) =>
+                tag.startsWith("@case-identity-rotate-"),
+              ) ||
+              hasCase("identity-revoke-focus") ||
+              hasCase("identity-revoke-current")
+            ? ["identity-sessions"]
+            : hasCase("clear-session-switch-poll")
+              ? ["clear-late-poll"]
+              : [];
       if (accounts.length) {
         const context = await browser.newContext({
           baseURL,

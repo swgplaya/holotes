@@ -140,7 +140,20 @@ function App() {
   });
   const authGeneration = useRef(0);
   const authController = useRef<AbortController | null>(null);
+  const pendingRecheck = useRef<{
+    generation: number;
+    rejected: Set<string>;
+  } | null>(null);
+  const passwordPost = useRef<string | null>(null);
   const loginController = useRef<AbortController | null>(null);
+  const logoutController = useRef<AbortController | null>(null);
+  const activeSession = useRef<string | undefined>(undefined);
+  const sessionId = user?.current_session_id;
+  const isCurrentSession = useCallback(
+    () => sessionId !== undefined && activeSession.current === sessionId,
+    [sessionId],
+  );
+  const [sessionsRevision, setSessionsRevision] = useState(0);
   const focusRecheckPending = useRef(false);
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState(false);
@@ -180,10 +193,23 @@ function App() {
     return () => mobile.removeEventListener("change", closeOnDesktop);
   }, []);
   const revalidate = useCallback((trigger?: "focus") => {
+    if (logoutController.current) {
+      if (trigger === "focus") return;
+      logoutController.current = null;
+      setBusy(false);
+    }
+    activeSession.current = undefined;
     authController.current?.abort();
     const controller = new AbortController();
     authController.current = controller;
+    // A second focus/storage event can supersede an unfinished profile read.
+    const previous = pendingRecheck.current;
+    const rejected =
+      previous?.generation === authGeneration.current
+        ? previous.rejected
+        : new Set<string>();
     const generation = ++authGeneration.current;
+    pendingRecheck.current = { generation, rejected };
     setUser(undefined);
     setScreen((current) =>
       trigger === "focus" && current === "login" ? current : "loading",
@@ -203,6 +229,11 @@ function App() {
         const current = await read<Account>("/profile", controller.signal);
         if (controller.signal.aborted || generation !== authGeneration.current)
           return;
+        if (rejected.has(current.current_session_id)) {
+          setScreen("login");
+          return;
+        }
+        activeSession.current = current.current_session_id;
         setUser(current);
         setScreen("ready");
       } catch (issue) {
@@ -213,6 +244,9 @@ function App() {
             ? "login"
             : "offline",
         );
+      } finally {
+        if (pendingRecheck.current?.generation === generation)
+          pendingRecheck.current = null;
       }
     }
     void start();
@@ -236,6 +270,8 @@ function App() {
       window.removeEventListener("storage", storage);
       window.removeEventListener("focus", focus);
       loginController.current = null;
+      logoutController.current = null;
+      activeSession.current = undefined;
       focusRecheckPending.current = false;
       authGeneration.current++;
       authController.current?.abort();
@@ -244,6 +280,7 @@ function App() {
 
   const handleError = useCallback((issue: unknown) => {
     if (issue instanceof ApiError && issue.status === 401) {
+      activeSession.current = undefined;
       setUser(undefined);
       setScreen("login");
       setError(new ApiError(401, "session", issue.requestId));
@@ -277,6 +314,7 @@ function App() {
       const current = await read<Account>("/profile", controller.signal);
       if (controller.signal.aborted || generation !== authGeneration.current)
         return;
+      activeSession.current = current.current_session_id;
       setUser(current);
       setScreen("ready");
     } catch (issue) {
@@ -295,11 +333,16 @@ function App() {
   }
 
   async function logout() {
+    if (logoutController.current) return;
+    activeSession.current = undefined;
+    setUser(undefined);
+    setScreen("loading");
     setBusy(true);
     setError(undefined);
     authController.current?.abort();
     const controller = new AbortController();
     authController.current = controller;
+    logoutController.current = controller;
     const generation = ++authGeneration.current;
     try {
       await write(
@@ -312,14 +355,20 @@ function App() {
       if (controller.signal.aborted || generation !== authGeneration.current)
         return;
       signalAuthChange();
-      setUser(undefined);
       setScreen("login");
     } catch (issue) {
-      if (generation !== authGeneration.current) return;
-      handleError(issue);
-      if (!(issue instanceof ApiError && issue.status === 401)) setError(issue);
+      if (controller.signal.aborted || generation !== authGeneration.current)
+        return;
+      if (issue instanceof ApiError && issue.status === 401) handleError(issue);
+      else {
+        setError(issue);
+        revalidate();
+      }
     } finally {
-      setBusy(false);
+      if (logoutController.current === controller) {
+        logoutController.current = null;
+        setBusy(false);
+      }
     }
   }
 
@@ -435,7 +484,86 @@ function App() {
   }
 
   function updateUser(next: User) {
-    setUser((previous) => (previous ? { ...previous, ...next } : previous));
+    if (!isCurrentSession()) return;
+    setUser((previous) =>
+      previous && previous.current_session_id === sessionId
+        ? {
+            ...previous,
+            ...next,
+            current_session_id: previous.current_session_id,
+          }
+        : previous,
+    );
+  }
+
+  async function changePassword(
+    currentPassword: FormDataEntryValue | null,
+    password: string,
+  ) {
+    if (!sessionId || !isCurrentSession() || passwordPost.current === sessionId)
+      return false;
+    // Profile can remount while the same session's POST is still pending.
+    passwordPost.current = sessionId;
+    const started = authGeneration.current;
+    try {
+      await write("POST", "/profile/password", {
+        current_password: currentPassword,
+        new_password: password,
+      });
+    } catch (issue) {
+      if (issue instanceof ApiError && issue.status === 401) {
+        const pending = pendingRecheck.current;
+        if (pending?.generation === authGeneration.current)
+          pending.rejected.add(sessionId);
+        else if (isCurrentSession()) handleError(issue);
+      } else if (isCurrentSession() && started === authGeneration.current) {
+        throw issue;
+      }
+      return false;
+    } finally {
+      if (passwordPost.current === sessionId) passwordPost.current = null;
+    }
+    if (started !== authGeneration.current) {
+      // A concurrent check may still deliver the pre-rotation profile.
+      // Supersede that read, but leave a confirmed replacement or login/logout alone.
+      if (
+        pendingRecheck.current?.generation === authGeneration.current ||
+        isCurrentSession()
+      )
+        revalidate();
+      return false;
+    }
+    if (!isCurrentSession()) return false;
+
+    // The cookie has rotated. Reject continuations from the old session
+    // even while the replacement profile is still in flight.
+    activeSession.current = undefined;
+    const generation = ++authGeneration.current;
+    authController.current?.abort();
+    const controller = new AbortController();
+    authController.current = controller;
+    try {
+      const current = await read<Account>("/profile", controller.signal);
+      if (generation !== authGeneration.current || controller.signal.aborted)
+        return false;
+      if (
+        current.id !== user?.id ||
+        !current.current_session_id ||
+        current.current_session_id === sessionId
+      ) {
+        revalidate();
+        return false;
+      }
+      activeSession.current = current.current_session_id;
+      setUser(current);
+      return true;
+    } catch (issue) {
+      if (generation !== authGeneration.current || controller.signal.aborted)
+        return false;
+      if (issue instanceof ApiError && issue.status === 401) handleError(issue);
+      else revalidate();
+      return false;
+    }
   }
   const group = groups.find(({ items }) =>
     items.some(([target]) => target === currentPage),
@@ -460,7 +588,17 @@ function App() {
         </p>
       ) : null;
   else if (settings)
-    content = <Profile {...common} user={user} onUser={updateUser} />;
+    content = (
+      <Profile
+        {...common}
+        user={user}
+        onUser={updateUser}
+        onChangePassword={changePassword}
+        sessionsRevision={sessionsRevision}
+        isCurrentSession={isCurrentSession}
+        onRevoked={() => setSessionsRevision((revision) => revision + 1)}
+      />
+    );
   else if (currentPage === "users")
     content = <Users {...common} onUser={updateUser} user={user} />;
   else if (currentPage === "audit") content = <Audit {...common} />;
