@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createContext, Script } from "node:vm";
+import { createContext, runInNewContext, Script } from "node:vm";
 import {
   lstat,
   mkdir,
@@ -25,6 +25,8 @@ import {
   extractPreparedArtifact,
   finalizePublicDiagnostics,
   formatDiagnosticSummary,
+  observedFailureIds,
+  observedSteps,
   projectDiagnostic,
   projectFailure,
   readSourceSetId,
@@ -49,7 +51,7 @@ const commit = "b".repeat(40);
 const id = "case-fixture-01";
 const sourceFile = "frontend/e2e/rules.spec.ts";
 
-async function observeR3(id, exercise) {
+async function observeR3(id, exercise, status = "failed") {
   const source = await readFile(join(root, "frontend/e2e/scenario.ts"), "utf8");
   const fixture = source
     .split("ci9Observation: [")[1]
@@ -64,30 +66,41 @@ async function observeR3(id, exercise) {
     Buffer,
     URL,
     performance,
-    process: { env: {} },
+    process: { env: { GITHUB_ACTIONS: "true" } },
     ci9Capture: new WeakMap(),
     ci9Mark: new WeakMap(),
     ci9ExpectedProfile: new WeakMap(),
   });
   const listeners = {};
-  const page = { on: (name, fn) => (listeners[name] = fn) };
+  const page = {
+    context: () => context,
+    on: (name, fn) => (listeners[name] = fn),
+  };
   const bindings = {};
+  let initScript;
   const context = {
     request: {},
     pages: () => [page],
     on() {},
-    addInitScript() {},
+    addInitScript(fn) {
+      initScript = fn;
+    },
     exposeBinding(name, fn) {
-      bindings[name] = (item) => fn({ page }, item);
+      bindings[name] = (item) => Promise.resolve(fn({ page }, item));
     },
   };
   let result;
-  await run({ context }, () => exercise(bindings, listeners), {
-    tags: [`@case-${id}`],
-    project: { use: {} },
-    status: "failed",
-    attach: (_, { body }) => (result = JSON.parse(body)),
-  });
+  const browser = { on() {}, off() {} };
+  await run(
+    { browser, context },
+    () => exercise(bindings, listeners, initScript),
+    {
+      tags: [`@case-${id}`],
+      project: { use: {} },
+      status,
+      attach: (_, { body }) => (result = JSON.parse(body)),
+    },
+  );
   assert.equal(validObservation(result), true);
   return result;
 }
@@ -126,6 +139,111 @@ test("CI9 R3 request mount ends on unmount or new document", async () => {
   );
 });
 
+test("abort signal after JSON differs from a rejected fetch", async () => {
+  const observation = await observeR3(
+    "identity-rotate-storage-new",
+    async (bindings, _, init) => {
+      let count = 0;
+      const window = {
+        ...bindings,
+        fetch: (_, options) =>
+          ++count === 1
+            ? Promise.resolve({ status: 200, json: () => Promise.resolve({}) })
+            : new Promise((_, reject) =>
+                options.signal.addEventListener("abort", () =>
+                  reject(new DOMException("cancelled", "AbortError")),
+                ),
+              ),
+      };
+      runInNewContext(
+        `(${init.toString()})({ expectedUser: null, detailed: false })`,
+        {
+          window,
+          URL,
+          Request,
+          Headers,
+          DOMException,
+          performance,
+          location: {
+            href: "https://example.test/",
+            origin: "https://example.test",
+          },
+          document: {},
+          MutationObserver: class {
+            observe() {}
+          },
+          addEventListener() {},
+        },
+      );
+      const late = new AbortController();
+      const response = await window.fetch("/api/v1/profile", {
+        signal: late.signal,
+      });
+      await response.json();
+      late.abort();
+      const cancelled = new AbortController();
+      const pending = window.fetch("/api/v1/profile", {
+        signal: cancelled.signal,
+      });
+      cancelled.abort();
+      await assert.rejects(pending);
+      await new Promise((resolve) => setImmediate(resolve));
+      for (let i = 0; i < 50; i++) await bindings.__ci9Emit({ t: "focus" });
+    },
+  );
+  const outcomes = (call) =>
+    observation.events
+      .filter((e) => e.call === call && e.t === "fetch-result")
+      .map((e) => e.c);
+  assert.deepEqual(outcomes(1), ["response", "json-ok", "abort-signal"]);
+  assert.deepEqual(outcomes(2), ["abort-signal", "abort"]);
+  assert.ok(observation.dropped && observation.incomplete);
+});
+
+for (const status of [200, 401]) {
+  const variant = status === 200 ? "new" : "error";
+  test(`buffered profile B (${status}) survives earlier abort and later profile C`, async () => {
+    const observation = await observeR3(
+      `identity-rotate-storage-${variant}`,
+      ({ __ci9Emit: emit, __ci9Document: document }) => {
+        document();
+        const profile = { t: "fetch-result", r: "profile", method: "GET" };
+        for (const call of [1, 2, 3]) {
+          emit({ ...profile, call, t: "fetch" });
+          emit({
+            ...profile,
+            call,
+            c: "response",
+            num: call === 2 ? status : 200,
+          });
+          emit({ ...profile, call, c: "json-ok" });
+          if (call === 2) emit({ t: "storage" });
+          if (call !== 3) emit({ ...profile, call, c: "abort-signal" });
+        }
+        for (let i = 0; i < 50; i++) emit({ t: "focus" });
+      },
+    );
+    assert.deepEqual(
+      observation.events
+        .filter(
+          (e) =>
+            e.p === "main" &&
+            e.d === 1 &&
+            e.call === 2 &&
+            e.r === "profile" &&
+            e.t === "fetch-result",
+        )
+        .map((e) => [e.c, e.num]),
+      [
+        ["response", status],
+        ["json-ok", undefined],
+        ["abort-signal", undefined],
+      ],
+    );
+    assert.ok(observation.dropped && observation.incomplete);
+  });
+}
+
 test("CI9 R3 Banking keeps the action preceding PUT", async () => {
   const result = await observeR3("banking-statement", ({ __ci9Emit: emit }) => {
     const noise = () => {
@@ -146,6 +264,100 @@ test("CI9 R3 Banking keeps the action preceding PUT", async () => {
   assert.ok(result.events.some(({ n, t }) => n === 43 && t === "click"));
 });
 
+test("queue refresh retains its HTTP and JSON after truncation", async () => {
+  const result = await observeR3("banking-statement", ({ __ci9Emit: emit }) => {
+    const r = "classifications";
+    const get = { t: "fetch", r, method: "GET" };
+    const response = { ...get, t: "fetch-result", c: "response" };
+    emit({ ...get, call: 1 });
+    emit({ ...response, method: "PUT", call: 2 });
+    emit({ ...get, call: 3 });
+    emit({ ...response, call: 1 });
+    emit({ ...response, call: 3 });
+    emit({ ...response, call: 3, c: "json-ok" });
+    for (let i = 0; i < 50; i++) emit({ t: "focus" });
+  });
+  assert.deepEqual(
+    result.events.filter((e) => e.call === 3).map((e) => e.c),
+    [undefined, "response", "json-ok"],
+  );
+});
+
+test("queue refresh keeps its own JSON error after an earlier error and tail eviction", async () => {
+  const result = await observeR3(
+    "banking-statement",
+    ({ __ci9Emit: emit, __ci9Document: document }) => {
+      document();
+      const r = "classifications";
+      const response = { t: "fetch-result", r, method: "GET" };
+      emit({ ...response, c: "json-error", call: 1 });
+      emit({ ...response, method: "PUT", c: "response", call: 2 });
+      emit({ t: "fetch", r, method: "GET", call: 3 });
+      emit({ ...response, c: "response", call: 3 });
+      emit({ ...response, c: "json-error", call: 3 });
+      for (let i = 0; i < 50; i++) emit({ t: "focus" });
+    },
+  );
+  assert.deepEqual(
+    result.events.filter((e) => e.call === 3).map((e) => e.c),
+    [undefined, "response", "json-error"],
+  );
+});
+
+test("overlapping actions use timestamps and distinguish failed from pending", () => {
+  const step = (line, start, duration, error) => ({
+    category: "pw:api",
+    location: { file: sourceFile, line },
+    startTime: new Date(start),
+    duration,
+    error,
+  });
+  const marks = observedSteps({
+    steps: [
+      step(10, 100, 50),
+      step(20, 120, 10, { message: "private" }),
+      step(30, 140, -1),
+      step(40, 90, 90),
+    ],
+  });
+  assert.equal(marks.started.line, 30);
+  assert.equal(marks.completed.line, 40);
+  assert.equal(marks.failed.line, 20);
+  assert.equal(marks.unfinished.line, 30);
+});
+
+test("timeout keeps safe steps and browser failure code", async () => {
+  const observation = await observeR3(
+    "identity-revoke-focus",
+    (_, page) =>
+      page.requestfailed({
+        url: () => "https://example.test/api/v1/sessions/private",
+        method: () => "DELETE",
+        failure: () => ({ errorText: "net::ERR_NETWORK_CHANGED" }),
+      }),
+    "timedOut",
+  );
+  const step = {
+    category: "pw:api",
+    title: "private",
+    location: { file: sourceFile, line: 42 },
+    duration: -1,
+  };
+  observation.steps = observedSteps({
+    steps: [
+      step,
+      { category: "hook", title: "After Hooks", steps: [step], duration: 7 },
+    ],
+  });
+  assert.equal(observation.events[0].c, "network-changed");
+  assert.equal(observation.steps.unfinished.line, 42);
+  assert.equal(observation.steps.teardownMs, 7);
+  assert.equal(validObservation(observation), true);
+  assert.doesNotMatch(JSON.stringify(observation), /private/);
+  observation.steps.started.file = "/private";
+  assert.equal(validObservation(observation), false);
+});
+
 test("CI9 R3 observation phase matches failure ID", () => {
   const observation = {
     schema: 1,
@@ -154,7 +366,7 @@ test("CI9 R3 observation phase matches failure ID", () => {
     incomplete: false,
   };
   const accepted = [];
-  for (const id of ["auth-prep", "jobs-late-202", "banking-statement"]) {
+  for (const id of observedFailureIds) {
     for (const slot of ["primary", "secondary"]) {
       const failure = primary({ id, observation });
       const report = diagnostic({
@@ -350,6 +562,7 @@ async function exerciseRunnerBrowser({
     readFile,
     lstat,
     projectDiagnostic,
+    observedFailureIds,
     validObservation,
     formatDiagnosticSummary,
     describeError: (error) => error?.message ?? String(error),
