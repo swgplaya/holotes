@@ -556,10 +556,20 @@ export const test = base.extend<{
   ci9Observation: void;
 }>({
   ci9Observation: [
-    async ({ context }, use, info) => {
-      const target = ["auth-prep", "jobs-late-202", "banking-statement"].find(
-        (id) => info.tags.includes(`@case-${id}`),
-      );
+    async ({ browser, context }, use, info) => {
+      const ci = process.env.GITHUB_ACTIONS === "true";
+      const targets = ["auth-prep", "jobs-late-202", "banking-statement"];
+      const detailed = targets.some((id) => info.tags.includes(`@case-${id}`));
+      if (ci)
+        targets.push(
+          "identity-rotate-storage-new",
+          "identity-rotate-storage-error",
+          "identity-revoke-focus",
+          "identity-two-devices",
+          "jobs-late-401",
+          "jobs-stale-profile",
+        );
+      const target = targets.find((id) => info.tags.includes(`@case-${id}`));
       if (!target) {
         await use();
         return;
@@ -576,6 +586,10 @@ export const test = base.extend<{
       const documentNumbers = new WeakMap<object, number>();
       const mountNumbers = new WeakMap<object, number>();
       const priorityEvents = new Map<string, Event & { n: number }>();
+      const recentFetchResults = new Map<
+        string,
+        Map<string, Event & { n: number }>
+      >();
       const priorityCounts = new Map<string, number>();
       const repeatedPriority = (key: string, maximum = 2) => {
         const count = (priorityCounts.get(key) ?? 0) + 1;
@@ -586,6 +600,7 @@ export const test = base.extend<{
         const type = event.t;
         const route = event.r;
         const state = event.v;
+        if (type === "requestfailed" && event.c !== "abort") return "network";
         if (type === "click" || type === "submit") return "action";
         if (type === "mount") return "mount";
         if (type === "document" && event.p === "main")
@@ -638,6 +653,23 @@ export const test = base.extend<{
             return String(state);
         }
         if (target === "banking-statement") {
+          if (state === "alert" && priorityEvents.has("put-response"))
+            return "save-alert";
+          if (
+            route === "classifications" &&
+            priorityEvents.has("put-response")
+          ) {
+            if (type === "fetch" && event.method === "GET") return "refresh";
+            const first = priorityEvents.get("refresh");
+            if (
+              first &&
+              type === "fetch-result" &&
+              first.call === event.call &&
+              first.d === event.d &&
+              first.p === event.p
+            )
+              return event.c === "response" ? "refresh-http" : "refresh-result";
+          }
           if (
             route === "classifications" &&
             type === "fetch" &&
@@ -678,7 +710,7 @@ export const test = base.extend<{
           )
             return String(state);
         }
-        if (target === "jobs-late-202") {
+        if (target.startsWith("jobs-late-")) {
           if (state === "profile-old" || state === "profile-new")
             return String(state);
           if (type === "intercepted") return "intercepted";
@@ -687,7 +719,7 @@ export const test = base.extend<{
           if (
             type === "response" &&
             route === "rules-apply" &&
-            event.status === 202
+            event.status === (target === "jobs-late-401" ? 401 : 202)
           )
             return "apply-response";
         }
@@ -732,6 +764,10 @@ export const test = base.extend<{
                 "put-request",
                 "idempotency-key",
                 "put-response",
+                "refresh",
+                "refresh-http",
+                "refresh-result",
+                "save-alert",
                 "json-result",
                 "version-incremented",
                 "counter-876",
@@ -757,6 +793,70 @@ export const test = base.extend<{
           ...event,
         };
         events.push(next);
+        if (!detailed) {
+          if (event.t === "fetch-result" && event.call !== undefined) {
+            const callKey = `${event.p}-${event.d}-${event.call}`;
+            if (
+              ["response", "json-ok", "json-error"].includes(String(event.c))
+            ) {
+              const results = recentFetchResults.get(callKey) ?? new Map();
+              results.set(String(event.c), next);
+              recentFetchResults.delete(callKey);
+              recentFetchResults.set(callKey, results);
+              if (recentFetchResults.size > 8)
+                recentFetchResults.delete(
+                  recentFetchResults.keys().next().value!,
+                );
+            }
+            // A can signal first and C can replace the latest profile results.
+            // Keep the buffered profile signalled by storage as one call.
+            if (
+              event.c === "abort-signal" &&
+              event.r === "profile" &&
+              target.startsWith("identity-rotate-storage-") &&
+              priorityEvents.has("storage") &&
+              !priorityEvents.has("buffered-signal")
+            ) {
+              const results = recentFetchResults.get(callKey);
+              const response = results?.get("response");
+              const json = results?.get("json-ok");
+              if (response && json) {
+                priorityEvents.set("buffered-response", response);
+                priorityEvents.set("buffered-json", json);
+                priorityEvents.set("buffered-signal", next);
+              }
+            }
+            if (
+              event.c === "abort-signal" &&
+              !priorityEvents.has("abort-signal")
+            ) {
+              for (const [code, result] of recentFetchResults.get(callKey) ??
+                [])
+                priorityEvents.set(`signal-${code}`, result);
+            }
+            if (
+              event.c === "abort-signal" &&
+              !recentFetchResults.get(callKey)?.has("json-ok") &&
+              !recentFetchResults.get(callKey)?.has("json-error") &&
+              !priorityEvents.has("signal-pending")
+            )
+              priorityEvents.set("signal-pending", next);
+          }
+          if (
+            event.c === "json-error" ||
+            event.c === "abort" ||
+            event.c === "abort-signal"
+          ) {
+            const code = String(event.c);
+            if (!priorityEvents.has(code)) priorityEvents.set(code, next);
+          }
+          if (event.t === "storage" || event.t === "focus")
+            priorityEvents.set(String(event.t), next);
+          if (event.p === "fixture" && event.t === "response")
+            priorityEvents.set(`fixture-${event.r}`, next);
+          if (event.s === "fetch" && event.t === "fetch-result")
+            priorityEvents.set(`${event.r}-${event.c}`, next);
+        }
         const key = priorityKey(next);
         if (
           target === "banking-statement" &&
@@ -776,12 +876,40 @@ export const test = base.extend<{
         if (attached) return;
         const priority = [
           ...new Map(
-            priorityOrder
+            [
+              "network",
+              "json-error",
+              "abort",
+              "abort-signal",
+              "signal-pending",
+              "signal-response",
+              "signal-json-ok",
+              "signal-json-error",
+              "buffered-response",
+              "buffered-json",
+              "buffered-signal",
+              "refresh",
+              "refresh-http",
+              "refresh-result",
+              "fixture-login",
+              "fixture-profile",
+              "storage",
+              "focus",
+              "csrf-response",
+              "login-response",
+              "login-json-ok",
+              "profile-response",
+              "profile-json-ok",
+              "profile-abort",
+              "sessions-response",
+              "password-response",
+              ...priorityOrder,
+            ]
               .map((key) => priorityEvents.get(key))
               .filter((event): event is Event & { n: number } => !!event)
               .map((event) => [event.n, event]),
           ).values(),
-        ];
+        ].slice(0, 32);
         const surroundingLimit = Math.max(0, 32 - priority.length);
         const firstCount = Math.min(4, Math.ceil(surroundingLimit / 2));
         const lastCount = surroundingLimit - firstCount;
@@ -804,9 +932,13 @@ export const test = base.extend<{
           incomplete: dropped || events.length > 32,
         };
         let bytes = Buffer.byteLength(JSON.stringify(observation), "utf8");
-        while (bytes > 8192 && observation.events.length > 0) {
-          if (observation.events.length > 8) observation.events.splice(8, 1);
-          else observation.events.pop();
+        // Leave room for the reporter's bounded source locations and timings.
+        const limit = ci ? 7680 : 8192;
+        while (bytes > limit && observation.events.length > 0) {
+          const index = observation.events.findIndex(
+            (event) => !priority.some((item) => item.n === event.n),
+          );
+          observation.events.splice(index, 1);
           observation.dropped = true;
           observation.incomplete = true;
           bytes = Buffer.byteLength(JSON.stringify(observation), "utf8");
@@ -854,7 +986,7 @@ export const test = base.extend<{
       const apiBaseURL =
         process.env.HOLOTES_E2E_URL ??
         (typeof configuredBaseURL === "string" ? configuredBaseURL : undefined);
-      if (typeof originalApiFetch === "function")
+      if (detailed && typeof originalApiFetch === "function")
         requestObject.fetch = function (...args: unknown[]) {
           const input = args[0];
           const options = args[1] as
@@ -964,6 +1096,9 @@ export const test = base.extend<{
         if (path === "/api/v1/auth/login") return "login";
         if (path === "/api/v1/auth/logout") return "logout";
         if (path === "/api/v1/profile") return "profile";
+        if (path === "/api/v1/profile/password") return "password";
+        if (path.startsWith("/api/v1/sessions")) return "sessions";
+        if (path === "/api/v1/users") return "users";
         if (path.startsWith("/api/v1/imports")) return "imports";
         if (path.startsWith("/api/v1/transactions")) return "transactions";
         if (path.startsWith("/api/v1/rules/apply")) return "rules-apply";
@@ -1091,6 +1226,7 @@ export const test = base.extend<{
         ]);
         const codeValues = new Set([
           "abort",
+          "abort-signal",
           "network",
           "json-ok",
           "json-error",
@@ -1103,6 +1239,8 @@ export const test = base.extend<{
           "login",
           "logout",
           "profile",
+          "password",
+          "sessions",
           "imports",
           "transactions",
           "rules",
@@ -1144,6 +1282,12 @@ export const test = base.extend<{
             item.method,
           )
             ? { method: item.method }
+            : {}),
+          ...(typeof item.call === "number" &&
+          Number.isInteger(item.call) &&
+          item.call > 0 &&
+          item.call <= 10000
+            ? { call: item.call }
             : {}),
           ...(typeof item.b === "boolean" ? { b: item.b } : {}),
           ...(typeof item.b2 === "boolean" ? { b2: item.b2 } : {}),
@@ -1275,7 +1419,7 @@ export const test = base.extend<{
           compareProfile(pageNo, role, expected);
       });
       await context.addInitScript(
-        (expectedUser: string | null) => {
+        ({ expectedUser, detailed }) => {
           type ObservationWindow = typeof window & {
             __ci9Document(): Promise<number | null>;
             __ci9Emit(
@@ -1297,6 +1441,7 @@ export const test = base.extend<{
             signal?: boolean,
             aborted?: boolean,
             method?: string,
+            call?: number,
           ) => {
             const routes = [
               "status",
@@ -1304,6 +1449,8 @@ export const test = base.extend<{
               "login",
               "logout",
               "profile",
+              "password",
+              "sessions",
               "imports",
               "transactions",
               "rules",
@@ -1315,6 +1462,7 @@ export const test = base.extend<{
             ];
             const codes = [
               "abort",
+              "abort-signal",
               "network",
               "json-ok",
               "json-error",
@@ -1329,6 +1477,7 @@ export const test = base.extend<{
                 c: codes.includes(v ?? "") ? v : undefined,
                 num,
                 method,
+                call,
                 b,
                 b2,
                 signal,
@@ -1364,6 +1513,21 @@ export const test = base.extend<{
             commentEmpty: boolean | null;
           } | null = null;
           const state = () => {
+            if (!detailed) {
+              const screen = document.querySelector("nav")
+                ? "ready"
+                : document.querySelector('input[name="login"]')
+                  ? "login"
+                  : "unknown";
+              const alert = document.querySelector('[role="alert"]');
+              const key = screen + Boolean(alert);
+              if (lastState !== key) {
+                lastState = key;
+                emit("state", screen);
+                if (alert) emit("state", "alert");
+              }
+              return;
+            }
             const navs = Array.from(document.querySelectorAll("nav"));
             const visibleNavCount = navs.filter(
               (nav) => nav.getClientRects().length > 0,
@@ -1474,6 +1638,7 @@ export const test = base.extend<{
             "/api/v1/auth/login",
             "/api/v1/auth/logout",
             "/api/v1/profile",
+            "/api/v1/sessions",
             "/api/v1/imports",
             "/api/v1/transactions",
             "/api/v1/rules",
@@ -1481,6 +1646,7 @@ export const test = base.extend<{
             "/api/v1/classifications",
           ];
           const nativeFetch = window.fetch;
+          let fetchNumber = 0;
           let csrfProof: string | null = null;
           let firstRowId: string | null = null;
           let nextRowId: string | null = null;
@@ -1750,6 +1916,20 @@ export const test = base.extend<{
               init?.signal ??
               (input instanceof Request ? input.signal : undefined);
             const hasSignal = signal !== undefined && signal !== null;
+            const call = ++fetchNumber;
+            const result = (code: string, status?: number) =>
+              emit(
+                "fetch-result",
+                code,
+                status,
+                route,
+                undefined,
+                undefined,
+                hasSignal,
+                signal?.aborted === true,
+                safeMethod,
+                call,
+              );
             emit(
               "fetch",
               undefined,
@@ -1760,40 +1940,18 @@ export const test = base.extend<{
               hasSignal,
               signal?.aborted === true,
               safeMethod,
+              call,
             );
             const requestPromise = nativeFetch.call(this, input, init);
             if (signal) {
-              signal.addEventListener(
-                "abort",
-                () =>
-                  emit(
-                    "fetch-result",
-                    "abort",
-                    undefined,
-                    route,
-                    undefined,
-                    undefined,
-                    true,
-                    true,
-                    safeMethod,
-                  ),
-                { once: true },
-              );
+              signal.addEventListener("abort", () => result("abort-signal"), {
+                once: true,
+              });
             }
             void requestPromise
               .then(
                 (response) => {
-                  emit(
-                    "fetch-result",
-                    "response",
-                    response.status,
-                    route,
-                    undefined,
-                    undefined,
-                    hasSignal,
-                    signal?.aborted === true,
-                    safeMethod,
-                  );
+                  result("response", response.status);
                   if (route === "classifications" && safeMethod === "PUT")
                     putPending = false;
                   const originalJson = response.json.bind(response);
@@ -1805,7 +1963,7 @@ export const test = base.extend<{
                       void jsonPromise
                         .then(
                           (raw: unknown) => {
-                            emit("fetch-result", "json-ok", undefined, route);
+                            result("json-ok");
                             const value =
                               raw && typeof raw === "object"
                                 ? (raw as Record<string, unknown>)
@@ -1951,12 +2109,7 @@ export const test = base.extend<{
                             return undefined;
                           },
                           () => {
-                            emit(
-                              "fetch-result",
-                              "json-error",
-                              undefined,
-                              route,
-                            );
+                            result("json-error");
                             if (
                               route === "classifications" &&
                               safeMethod === "PUT"
@@ -1965,30 +2118,22 @@ export const test = base.extend<{
                           },
                         )
                         .catch(() => {
-                          emit("fetch-result", "unknown", undefined, route);
+                          result("unknown");
                         });
                     }
                     return jsonPromise;
                   };
                 },
                 (error) => {
-                  emit(
-                    "fetch-result",
+                  result(
                     error instanceof DOMException && error.name === "AbortError"
                       ? "abort"
                       : "network",
-                    undefined,
-                    route,
-                    undefined,
-                    undefined,
-                    hasSignal,
-                    signal?.aborted === true,
-                    safeMethod,
                   );
                 },
               )
               .catch(() => {
-                emit("fetch-result", "unknown", undefined, route);
+                result("unknown");
               });
             return requestPromise;
           };
@@ -1998,6 +2143,8 @@ export const test = base.extend<{
             if (pathname === "/api/v1/auth/login") return "login";
             if (pathname === "/api/v1/auth/logout") return "logout";
             if (pathname === "/api/v1/profile") return "profile";
+            if (pathname === "/api/v1/profile/password") return "password";
+            if (pathname.startsWith("/api/v1/sessions")) return "sessions";
             if (pathname.startsWith("/api/v1/imports")) return "imports";
             if (pathname.startsWith("/api/v1/transactions"))
               return "transactions";
@@ -2011,14 +2158,19 @@ export const test = base.extend<{
             return "other";
           }
         },
-        target === "auth-prep" ? "e2e-admin" : null,
+        { expectedUser: target === "auth-prep" ? "e2e-admin" : null, detailed },
       );
       const pages: object[] = [];
+      const auxiliary = new WeakMap<BrowserContext, "fixture" | "device">();
       const watchPage = (observedPage: Page) => {
         const index = pages.length;
-        pages.push(observedPage);
-        pageNumbers.set(observedPage, index);
-        const label = index === 0 ? "main" : index === 1 ? "next" : "other";
+        const extra = auxiliary.get(observedPage.context());
+        if (!extra) {
+          pages.push(observedPage);
+          pageNumbers.set(observedPage, index);
+        }
+        const label =
+          extra ?? (index === 0 ? "main" : index === 1 ? "next" : "other");
         const methodOf = (request: PlaywrightRequest) => {
           const method = request.method();
           return ["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method)
@@ -2040,6 +2192,7 @@ export const test = base.extend<{
             ...(mount === undefined ? {} : { m: mount }),
           });
           requestNumbers.set(request, event.n as number);
+          if (extra || !detailed) return;
           let headers: Record<string, string>;
           try {
             headers = await request.allHeaders();
@@ -2113,9 +2266,7 @@ export const test = base.extend<{
             ...(requestMounts.has(request)
               ? { m: requestMounts.get(request) }
               : {}),
-            c: request.failure()?.errorText?.toLowerCase().includes("abort")
-              ? "abort"
-              : "network",
+            c: networkCode(request.failure()?.errorText),
           }),
         );
         observedPage.on("pageerror", () =>
@@ -2125,19 +2276,47 @@ export const test = base.extend<{
           record({ t: "close", p: label, s: "browser", r: "other" }),
         );
       };
+      function networkCode(error?: string) {
+        switch (error) {
+          case "net::ERR_NETWORK_CHANGED":
+            return "network-changed";
+          case "net::ERR_CONNECTION_RESET":
+            return "connection-reset";
+          case "net::ERR_CONNECTION_REFUSED":
+            return "connection-refused";
+          case "net::ERR_TIMED_OUT":
+            return "timed-out";
+          default:
+            return error?.toLowerCase().includes("abort") ? "abort" : "network";
+        }
+      }
       for (const existing of context.pages()) watchPage(existing);
       context.on("page", watchPage);
+      // These cases create the administrator context before any second device.
+      let prepared = false;
+      const watchContext = (other: BrowserContext) => {
+        if (other === context) return;
+        auxiliary.set(other, prepared ? "device" : "fixture");
+        prepared = true;
+        other.on("page", watchPage);
+      };
+      if (ci) browser.on("context", watchContext);
       try {
         await use();
       } finally {
-        if (info.status === "failed") {
+        if (ci) browser.off("context", watchContext);
+        if (
+          info.status === "failed" ||
+          info.status === "timedOut" ||
+          info.status === "interrupted"
+        ) {
           try {
             await attachObservation();
           } catch {
             dropped = true;
           }
         }
-        if (typeof originalApiFetch === "function")
+        if (detailed && typeof originalApiFetch === "function")
           requestObject.fetch = originalApiFetch;
       }
     },

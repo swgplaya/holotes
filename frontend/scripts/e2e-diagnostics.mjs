@@ -107,10 +107,16 @@ const shaPattern = /^[a-f0-9]{64}$/;
 const versionPattern = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$/;
 const maxSummaryBytes = 256 * 1024;
 const maxEvents = 32;
-const observedFailureIds = new Set([
+export const observedFailureIds = new Set([
   "auth-prep",
   "jobs-late-202",
   "banking-statement",
+  "identity-rotate-storage-new",
+  "identity-rotate-storage-error",
+  "identity-revoke-focus",
+  "identity-two-devices",
+  "jobs-late-401",
+  "jobs-stale-profile",
 ]);
 const observationRoutes = new Set([
   "status",
@@ -118,6 +124,9 @@ const observationRoutes = new Set([
   "login",
   "logout",
   "profile",
+  "password",
+  "sessions",
+  "users",
   "imports",
   "transactions",
   "rules",
@@ -151,7 +160,14 @@ const observationEvents = new Set([
   "release",
   "apply",
 ]);
-const observationPages = new Set(["main", "next", "api", "other"]);
+const observationPages = new Set([
+  "main",
+  "next",
+  "api",
+  "fixture",
+  "device",
+  "other",
+]);
 const observationSources = new Set(["browser", "fetch", "dom", "api"]);
 const observationStates = new Set([
   "loading",
@@ -245,7 +261,12 @@ const observationStates = new Set([
 ]);
 const observationCodes = new Set([
   "abort",
+  "abort-signal",
   "network",
+  "network-changed",
+  "connection-reset",
+  "connection-refused",
+  "timed-out",
   "json-ok",
   "json-error",
   "response",
@@ -427,9 +448,62 @@ function validPrimary(value) {
   return true;
 }
 
+// Keep source coordinates only. Step titles, arguments and errors can contain
+// form values. A pending action is evidence of progress, not the failure site.
+export function observedSteps(result) {
+  const marks = new Map();
+  const times = new Map();
+  let order = 0;
+  function latest(key, mark, time) {
+    if (!times.has(key) || time >= times.get(key)) {
+      times.set(key, time);
+      marks.set(key, mark);
+    }
+  }
+  function visit(steps, phase) {
+    for (const step of steps ?? []) {
+      if (step.category === "hook") {
+        if (step.title === "Worker Cleanup") continue;
+        if (step.title === "After Hooks" || step.title === "Before Hooks") {
+          const setup = step.title === "Before Hooks";
+          if (integer(step.duration, -1, 86400000))
+            marks.set(setup ? "setupMs" : "teardownMs", step.duration);
+          if (setup) visit(step.steps, "setup");
+          continue;
+        }
+      }
+      if (["pw:api", "expect"].includes(step.category)) {
+        const { file, line } = locationFrom(null, step, null);
+        if (file && integer(step.duration, -1, 86400000)) {
+          const mark = { file, line, phase, ms: step.duration };
+          const timestamp =
+            step.startTime instanceof Date
+              ? step.startTime.getTime()
+              : Number.NaN;
+          const start = Number.isFinite(timestamp) ? timestamp : ++order;
+          latest("started", mark, start);
+          if (step.duration < 0 && !step.error)
+            latest("unfinished", mark, start);
+          if (step.error)
+            latest(
+              "failed",
+              mark,
+              step.duration < 0 ? start : start + step.duration,
+            );
+          else if (step.duration >= 0)
+            latest("completed", mark, start + step.duration);
+        }
+      }
+      visit(step.steps, phase);
+    }
+  }
+  visit(result.steps, "body");
+  return Object.fromEntries(marks);
+}
+
 export function validObservation(value) {
   if (
-    !onlyKeys(value, ["schema", "events", "dropped", "incomplete"]) ||
+    !onlyKeys(value, ["schema", "events", "dropped", "incomplete", "steps"]) ||
     !hasKeys(value, ["schema", "events", "dropped", "incomplete"]) ||
     value.schema !== 1 ||
     !Array.isArray(value.events) ||
@@ -439,6 +513,32 @@ export function validObservation(value) {
   )
     return false;
   if (Buffer.byteLength(JSON.stringify(value), "utf8") > 8192) return false;
+  if (value.steps !== undefined) {
+    if (
+      !onlyKeys(value.steps, [
+        "started",
+        "completed",
+        "failed",
+        "unfinished",
+        "setupMs",
+        "teardownMs",
+      ])
+    )
+      return false;
+    for (const [key, mark] of Object.entries(value.steps)) {
+      if (key === "setupMs" || key === "teardownMs") {
+        if (!integer(mark, -1, 86400000)) return false;
+        continue;
+      }
+      if (
+        !onlyKeys(mark, ["file", "line", "phase", "ms"]) ||
+        !safeLocation(mark.file, mark.line, null) ||
+        !["setup", "body"].includes(mark.phase) ||
+        !integer(mark.ms, -1, 86400000)
+      )
+        return false;
+    }
+  }
   return value.events.every((event) => {
     if (
       !onlyKeys(event, [
@@ -457,6 +557,7 @@ export function validObservation(value) {
         "aborted",
         "ms",
         "runnerMs",
+        "call",
         "status",
         "method",
         "num",
@@ -480,6 +581,7 @@ export function validObservation(value) {
       (event.aborted === undefined || typeof event.aborted === "boolean") &&
       (event.ms === undefined || integer(event.ms, 0, 86400000)) &&
       (event.runnerMs === undefined || integer(event.runnerMs, 0, 86400000)) &&
+      (event.call === undefined || integer(event.call, 1, 10000)) &&
       (event.status === undefined || integer(event.status, 100, 599)) &&
       (event.method === undefined ||
         ["GET", "POST", "PUT", "PATCH", "DELETE", "OTHER"].includes(

@@ -8,13 +8,12 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { projectFailure, validObservation } from "./e2e-diagnostics.mjs";
-
-const observationIds = new Set([
-  "auth-prep",
-  "jobs-late-202",
-  "banking-statement",
-]);
+import {
+  observedFailureIds,
+  observedSteps,
+  projectFailure,
+  validObservation,
+} from "./e2e-diagnostics.mjs";
 
 /** @import {TestCase,TestResult,TestStep,FullConfig,Suite,FullResult} from "@playwright/test/reporter" */
 export default class AcceptanceReporter {
@@ -157,7 +156,14 @@ export default class AcceptanceReporter {
         result.status === "passed" || result.status === "skipped"
           ? null
           : projectFailure({ id: entry.id, result, test });
-      if (failure && observationIds.has(entry.id)) {
+      if (
+        failure &&
+        observedFailureIds.has(entry.id) &&
+        (process.env.GITHUB_ACTIONS === "true" ||
+          ["auth-prep", "jobs-late-202", "banking-statement"].includes(
+            entry.id,
+          ))
+      ) {
         const attachments = result.attachments.filter(
           (item) => item.name === "ci9-observation",
         );
@@ -174,6 +180,18 @@ export default class AcceptanceReporter {
             this.collectionFailed = true;
           }
         } else this.collectionFailed = true;
+        const steps = observedSteps(result);
+        if (Object.keys(steps).length) {
+          const observation = failure.observation ?? {
+            schema: 1,
+            events: [],
+            dropped: false,
+            incomplete: true,
+          };
+          const enriched = { ...observation, steps };
+          if (validObservation(enriched))
+            failure = { ...failure, observation: enriched };
+        }
       }
       const sequence = failure ? ++this.failureSequence : null;
       if (failure) failure = { ...failure, sequence };

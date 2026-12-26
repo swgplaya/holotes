@@ -24,6 +24,7 @@ import { StringDecoder } from "node:string_decoder";
 import { fileURLToPath } from "node:url";
 import {
   formatDiagnosticSummary,
+  observedFailureIds,
   projectDiagnostic,
   validObservation,
   writeDiagnostic,
@@ -1274,7 +1275,8 @@ async function browser(discovery, phase, expected, parent = main) {
   const observationContext = (failureId, failurePhase, status) =>
     ["failed", "timedOut", "interrupted"].includes(status) &&
     ((failureId === "auth-prep" && failurePhase === "auth-prep") ||
-      (["jobs-late-202", "banking-statement"].includes(failureId) &&
+      (failureId !== "auth-prep" &&
+        observedFailureIds.has(failureId) &&
         failurePhase === "functional"));
   if (reportState === "valid" && report) {
     let malformedObservation = false;
