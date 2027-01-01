@@ -108,6 +108,7 @@ function useTask(onError: Common["onError"]) {
 }
 
 interface ProfileProps extends UserProps {
+  passwordChanged: boolean;
   onChangePassword: (
     current: FormDataEntryValue | null,
     password: string,
@@ -124,15 +125,15 @@ export function Profile({
   user,
   onUser,
   onChangePassword,
+  passwordChanged,
   sessionsRevision,
   isCurrentSession,
   onRevoked,
 }: ProfileProps) {
   const [sessions, setSessions] = useState<Session[]>();
   const [notice, setNotice] = useState<
-    "profile-saved" | "profile-password-changed"
-  >();
-  const [passwordRevision, setPasswordRevision] = useState(0);
+    "profile-saved" | "profile-password-changed" | undefined
+  >(passwordChanged ? "profile-password-changed" : undefined);
   const { run, busy, error, setError } = useTask(onError);
   const available = languages.includes(user.locale)
     ? languages
@@ -145,10 +146,9 @@ export function Profile({
         if (current && isCurrentSession()) setSessions(value);
       })
       .catch((issue) => {
-        if (current && isCurrentSession()) {
-          setError(issue);
-          onError(issue);
-        }
+        if (current && isCurrentSession()) setError(issue);
+        // The workspace also checks for a rejection during focus validation.
+        onError(issue);
       });
     return () => {
       current = false;
@@ -160,6 +160,7 @@ export function Profile({
       await write("DELETE", `/sessions/${id}`);
     } catch (issue) {
       if (isCurrentSession()) throw issue;
+      onError(issue);
       return;
     }
     // Focus can remount Profile while the same session's DELETE is pending.
@@ -192,6 +193,7 @@ export function Profile({
                   });
                 } catch (issue) {
                   if (isCurrentSession()) throw issue;
+                  onError(issue);
                   return;
                 }
                 if (!isCurrentSession()) return;
@@ -219,19 +221,9 @@ export function Profile({
           <h2>{t("profile-change-password")}</h2>
           <form
             onSubmit={(event) => {
-              const { element, data } = form(event);
+              const { data } = form(event);
               void run(async () => {
-                if (
-                  !(await onChangePassword(
-                    data.get("current"),
-                    newPassword(data),
-                  ))
-                )
-                  return;
-                element.reset();
-                setPasswordRevision((revision) => revision + 1);
-                setNotice("profile-password-changed");
-                setSessions(undefined);
+                await onChangePassword(data.get("current"), newPassword(data));
               });
             }}
           >
@@ -244,7 +236,7 @@ export function Profile({
                 autoComplete="current-password"
               />
             </label>
-            <PasswordFields key={passwordRevision} t={t} />
+            <PasswordFields t={t} />
             <button className="primary" disabled={busy}>
               {t("profile-change-password")}
             </button>

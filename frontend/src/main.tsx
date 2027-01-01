@@ -107,7 +107,7 @@ function SourceOffer({ t }: { t: Translator }) {
   );
 }
 
-type Screen = "loading" | "setup" | "login" | "ready" | "offline";
+type Screen = "loading" | "setup" | "login" | "ready" | "checking" | "offline";
 
 function path() {
   return window.location.pathname.replace(/^\/+|\/+$/g, "");
@@ -142,6 +142,7 @@ function App() {
   const authController = useRef<AbortController | null>(null);
   const pendingRecheck = useRef<{
     generation: number;
+    session?: string;
     rejected: Set<string>;
   } | null>(null);
   const passwordPost = useRef<string | null>(null);
@@ -154,6 +155,11 @@ function App() {
     [sessionId],
   );
   const [sessionsRevision, setSessionsRevision] = useState(0);
+  const [passwordChanged, setPasswordChanged] = useState<string>();
+  useEffect(() => {
+    if (page !== "settings" || passwordChanged !== sessionId)
+      setPasswordChanged(undefined);
+  }, [page, passwordChanged, sessionId]);
   const focusRecheckPending = useRef(false);
   const [error, setError] = useState<unknown>();
   const [busy, setBusy] = useState(false);
@@ -198,6 +204,10 @@ function App() {
       logoutController.current = null;
       setBusy(false);
     }
+    const session =
+      trigger === "focus"
+        ? (activeSession.current ?? pendingRecheck.current?.session)
+        : undefined;
     activeSession.current = undefined;
     authController.current?.abort();
     const controller = new AbortController();
@@ -209,10 +219,14 @@ function App() {
         ? previous.rejected
         : new Set<string>();
     const generation = ++authGeneration.current;
-    pendingRecheck.current = { generation, rejected };
-    setUser(undefined);
+    pendingRecheck.current = { generation, rejected, session };
+    if (!session) setUser(undefined);
     setScreen((current) =>
-      trigger === "focus" && current === "login" ? current : "loading",
+      session
+        ? "checking"
+        : trigger === "focus" && current === "login"
+          ? current
+          : "loading",
     );
     async function start() {
       try {
@@ -223,22 +237,30 @@ function App() {
         if (controller.signal.aborted || generation !== authGeneration.current)
           return;
         if (!initialized) {
+          setUser(undefined);
           setScreen("setup");
           return;
         }
         const current = await read<Account>("/profile", controller.signal);
         if (controller.signal.aborted || generation !== authGeneration.current)
           return;
-        if (rejected.has(current.current_session_id)) {
+        if (
+          !current.current_session_id ||
+          rejected.has(current.current_session_id)
+        ) {
+          setUser(undefined);
           setScreen("login");
           return;
         }
         activeSession.current = current.current_session_id;
+        if (session === current.current_session_id)
+          setSessionsRevision((revision) => revision + 1);
         setUser(current);
         setScreen("ready");
       } catch (issue) {
         if (controller.signal.aborted || generation !== authGeneration.current)
           return;
+        setUser(undefined);
         setScreen(
           issue instanceof ApiError && issue.status === 401
             ? "login"
@@ -286,6 +308,21 @@ function App() {
       setError(new ApiError(401, "session", issue.requestId));
     }
   }, []);
+
+  const handleWorkspaceError = useCallback(
+    (issue: unknown) => {
+      if (!sessionId || !(issue instanceof ApiError) || issue.status !== 401)
+        return;
+      const pending = pendingRecheck.current;
+      if (
+        pending?.generation === authGeneration.current &&
+        pending.session === sessionId
+      )
+        pending.rejected.add(sessionId);
+      else if (isCurrentSession()) handleError(issue);
+    },
+    [sessionId, isCurrentSession, handleError],
+  );
 
   async function signIn(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -425,7 +462,7 @@ function App() {
     </button>
   );
 
-  if (screen !== "ready" || !user) {
+  if ((screen !== "ready" && screen !== "checking") || !user) {
     const title =
       screen === "setup"
         ? t("setup-title")
@@ -555,6 +592,7 @@ function App() {
         return false;
       }
       activeSession.current = current.current_session_id;
+      setPasswordChanged(current.current_session_id);
       setUser(current);
       return true;
     } catch (issue) {
@@ -573,7 +611,7 @@ function App() {
   const allowed = settings
     ? user.permissions.includes("manage_profile")
     : !!group && user.permissions.includes(group.permission);
-  const common = { t, locale, onError: handleError };
+  const common = { t, locale, onError: handleWorkspaceError };
   const title = settings
     ? t("nav-settings")
     : item
@@ -594,6 +632,7 @@ function App() {
         user={user}
         onUser={updateUser}
         onChangePassword={changePassword}
+        passwordChanged={passwordChanged === sessionId}
         sessionsRevision={sessionsRevision}
         isCurrentSession={isCurrentSession}
         onRevoked={() => setSessionsRevision((revision) => revision + 1)}
@@ -628,6 +667,9 @@ function App() {
 
   return (
     <div
+      key={`${user.id}:${user.current_session_id}`}
+      style={screen === "checking" ? { display: "none" } : undefined}
+      inert={screen === "checking"}
       className="workspace"
       onKeyDown={(event) => {
         if (navigation && event.key === "Escape") {

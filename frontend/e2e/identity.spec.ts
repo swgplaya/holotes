@@ -820,6 +820,51 @@ async function revokeDuringChange(
   } else if (variant === "current") {
     await expect(loginField).toBeVisible();
     await expect(page.getByRole("navigation")).toHaveCount(0);
+
+    // The synthetic 401 left the server session intact. Repeat with a
+    // successful profile already buffered when the rejection arrives.
+    await page.reload();
+    await expect(two).toBeVisible();
+    const held = await holdProfile(page);
+    const denied = barrier();
+    await page.route(
+      `**${path}`,
+      async (route) => {
+        await denied.waiting;
+        await route.fulfill({ status: 401, json: { code: "session" } });
+      },
+      { times: 1 },
+    );
+    const revoke = page.getByRole("button", {
+      name: "Отозвать",
+      includeHidden: true,
+    });
+    try {
+      const request = page.waitForRequest(`**${path}`);
+      await revoke.click();
+      const deletion = await request;
+      expect(deletion.method()).toBe("DELETE");
+      await expect(revoke).toBeDisabled();
+      const refreshed = page.waitForResponse(browserProfile);
+      await triggerCheck(page, "focus");
+      const buffered = await refreshed;
+      expect(buffered.status()).toBe(200);
+      expect(
+        (await buffered.json()).current_session_id ===
+          initial.current_session_id,
+      ).toBe(true);
+      await expect.poll(() => held.evaluate((g) => g.buffered())).toBe(true);
+      denied.release();
+      expect((await deletion.response())?.status()).toBe(401);
+      // useTask clears busy only after processing the failed DELETE.
+      await expect(revoke).toBeEnabled();
+    } finally {
+      denied.release();
+      await held.evaluate((g) => g.release());
+    }
+    await expect.poll(() => held.evaluate((g) => g.consumed())).toBe(true);
+    await expect(loginField).toBeVisible();
+    await expect(page.getByRole("navigation")).toHaveCount(0);
   } else {
     expect((await profile(page)).current_session_id).toBe(replacement);
     await expect(page.getByRole("navigation")).toBeVisible();

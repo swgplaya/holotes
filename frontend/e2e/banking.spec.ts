@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { readFileSync } from "node:fs";
 import { appendFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import { type Page, type APIResponse } from "@playwright/test";
+import { type Page, type APIResponse, type Request } from "@playwright/test";
 import {
   expect,
   restartScenarioBackend,
@@ -152,15 +152,83 @@ async function setTheme(page: Page, theme: "light" | "dark") {
   await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
 }
 
+async function checkStatementFocus(page: Page, session: string) {
+  const upload = page.locator('.bank-drop input[type="file"]');
+  const selected = await upload.evaluateHandle((input: HTMLInputElement) => ({
+    input,
+    file: input.files?.[0],
+  }));
+  expect(await selected.evaluate(({ file }) => file?.name)).toBe(
+    "tbank_demo_statement.csv",
+  );
+  const preview = page.getByRole("button", { name: "Предпросмотр выписки" });
+  await expect(preview).toBeEnabled();
+
+  // Hold the real profile until the pending UI has committed. A fast 200
+  // must not let assertions pass against the pre-focus DOM.
+  let connectedDuringCheck = false;
+  await page.route(
+    "**/api/v1/profile",
+    async (route) => {
+      const response = await route.fetch();
+      await expect(preview).toBeHidden();
+      connectedDuringCheck = await selected.evaluate(
+        ({ input }) => input.isConnected,
+      );
+      await route.fulfill({ response });
+    },
+    { times: 1 },
+  );
+  const status = page.waitForResponse("**/api/v1/auth/status");
+  const profile = page.waitForResponse("**/api/v1/profile");
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  expect((await status).status()).toBe(200);
+  const response = await profile;
+  expect(response.request().method()).toBe("GET");
+  expect(response.status()).toBe(200);
+  expect(
+    !!session && (await response.json()).current_session_id === session,
+  ).toBe(true);
+  await expect(preview).toBeVisible();
+  // A detached input can still hold its File. Inspect the live form.
+  const selection = await upload.evaluate(
+    (current: HTMLInputElement, { input, file }) => ({
+      connected: input.isConnected,
+      sameInput: current === input,
+      sameFile: current.files?.[0] === file,
+    }),
+    selected,
+  );
+  await selected.dispose();
+  return {
+    connectedDuringCheck,
+    ...selection,
+    filenameVisible: await page
+      .getByText("Выбран файл: tbank_demo_statement.csv")
+      .isVisible(),
+    previewEnabled: await preview.isEnabled(),
+  };
+}
+
 async function importing(
   page: Page,
   inserted: number,
   duplicates: number,
   confirmation?: {
+    session: string;
     before: () => Promise<void>;
     after: () => Promise<void>;
   },
 ) {
+  let previews = 0;
+  const countPreview = (request: Request) => {
+    if (
+      request.method() === "POST" &&
+      new URL(request.url()).pathname === "/api/v1/imports/previews"
+    )
+      previews++;
+  };
+  page.on("request", countPreview);
   if (inserted > 0) {
     const chooser = page.waitForEvent("filechooser");
     await page.getByRole("button", { name: "Выбрать файл" }).press("Enter");
@@ -186,6 +254,18 @@ async function importing(
   await expect(
     page.getByText("Выбран файл: tbank_demo_statement.csv"),
   ).toBeVisible();
+  if (confirmation) {
+    const selection = await checkStatementFocus(page, confirmation.session);
+    expect(previews).toBe(0);
+    expect(selection).toEqual({
+      connectedDuringCheck: true,
+      connected: true,
+      sameInput: true,
+      sameFile: true,
+      filenameVisible: true,
+      previewEnabled: true,
+    });
+  }
   const uploaded = page.waitForResponse(
     (response) =>
       new URL(response.url()).pathname === "/api/v1/imports/previews" &&
@@ -203,6 +283,8 @@ async function importing(
   }
   const previewCount = page.getByText(/^Исходных строк:/);
   await expect(previewCount).toBeVisible();
+  page.off("request", countPreview);
+  expect(previews).toBe(1);
   await expect(previewCount).toHaveText(
     "Исходных строк: 877. Подготовлено операций: 877. Показано: 20.",
   );
@@ -331,6 +413,7 @@ test("statement, financial totals, RBAC and batch removal @case-banking-statemen
     );
   };
   await importing(page, 877, 0, {
+    session: principal.current_session_id,
     before: interceptConfirmation,
     after: async () => {
       await expect(page.getByRole("alert")).toContainText(
