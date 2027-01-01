@@ -131,8 +131,10 @@ export class ScenarioControl {
     this.#finishing = false;
   }
 
-  async #dispatch({ operation, generation, epoch, query }, budget) {
-    if (operation === "generation") return { epoch: this.#epoch };
+  async #dispatch(
+    { operation, generation, epoch, query, observeSignal },
+    budget,
+  ) {
     if (!generationPattern.test(generation ?? ""))
       throw new ControlConflict("Invalid scenario generation");
     if (operation === "begin") {
@@ -200,7 +202,9 @@ export class ScenarioControl {
       return { result };
     }
     if (operation === "stop-rules-concurrent" && current.ruleJob)
-      await this.actions.stop(current, budget);
+      return (
+        (await this.actions.stop(current, budget, observeSignal === true)) ?? {}
+      );
     else if (operation === "restart" && !current.ruleJob)
       await this.actions.restart(current, budget);
     else if (operation === "audit") await this.actions.audit(current, budget);

@@ -33,8 +33,16 @@ import {
   childEnvironment,
   imageIdPattern,
   launchPlan,
+  jobStories,
   selectScenarios,
 } from "./e2e-plan.mjs";
+import { runJobs } from "./jobs.mjs";
+import { uuidPattern } from "../e2e/rule-worker.ts";
+import {
+  checks,
+  inventoryWithChecks,
+  runCheck,
+} from "./e2e-infrastructure.mjs";
 import {
   aclResult,
   assertComposeContract,
@@ -45,6 +53,7 @@ import {
   localEngine,
   publishedHttpsPort,
   scratchCheck,
+  serverNetworkReadiness,
   windowsAclCommand,
 } from "./e2e-platform.mjs";
 import { prepareSqlEngine } from "./e2e-sql-engine.mjs";
@@ -290,38 +299,22 @@ const publicDiagnosticName = () => {
 };
 async function savePublicDiagnostic() {
   const stageName = publicDiagnosticName();
-  const reportData = diagnostic.playwright?.report;
   const processData = diagnostic.playwright?.process ?? null;
-  const state =
-    reportData?.state ?? (stageName === "e2e" ? "not-applicable" : null);
-  const report = reportData
-    ? {
-        state,
-        status: reportData.status,
-        selected: reportData.selected,
-        executed: reportData.executed,
-        passed: reportData.passed,
-        failed: reportData.failed,
-        skipped: reportData.skipped,
-        unexecuted: reportData.unexecuted,
-        unexecutedIds: reportData.unexecutedIds,
-        lastStarted: reportData.lastStarted,
-        extra: reportData.extra,
-        failures: reportData.failures,
-      }
-    : null;
+  const direct = diagnostic.results?.[diagnostic.failedCheckId];
   const primary =
     diagnostic.playwright?.primary ??
     (failure === undefined
       ? null
       : {
           kind:
-            diagnostic.playwright?.process?.outcome === "timeout"
+            direct?.status === "timedOut" || processData?.outcome === "timeout"
               ? "timeout"
-              : "unknown",
-          id: null,
-          retry: null,
-          status: null,
+              : direct?.assertion
+                ? "assertion"
+                : "unknown",
+          id: diagnostic.failedCheckId ?? null,
+          retry: diagnostic.failedCheckId ? 0 : null,
+          status: direct?.status ?? null,
           matcher: null,
           file: null,
           line: null,
@@ -375,43 +368,12 @@ async function savePublicDiagnostic() {
         : failure === undefined
           ? "incomplete"
           : "failed",
-    phase: [
-      "engine",
-      "artifact",
-      "db-start",
-      "migration",
-      "ledger",
-      "isolation",
-      "foundation",
-      "health",
-      "roles",
-      "persistence",
-      "sigterm",
-      "tls-positive",
-      "tls-negative",
-      "preflight",
-      "startup",
-      "readiness",
-      "certificate",
-      "setup",
-      "bootstrap",
-      "auth-prep",
-      "template",
-      "control",
-      "functional",
-      "finish",
-      "cleanup",
-    ].includes(
+    phase:
       diagnostic.failurePhase ??
-        diagnostic.playwright?.phase ??
-        diagnostic.currentPhase,
-    )
-      ? (diagnostic.failurePhase ??
-        diagnostic.playwright?.phase ??
-        diagnostic.currentPhase)
-      : "unknown",
+      diagnostic.playwright?.phase ??
+      diagnostic.currentPhase,
     process: processData,
-    report,
+    report: diagnostic.playwright?.report ?? null,
     primary,
     secondary: diagnostic.playwright?.secondary ?? [],
     cleanup: {
@@ -615,6 +577,7 @@ async function recordProcess({ stdout, stderr, ...result }) {
   ];
   if (
     !x1 &&
+    result.phase !== "Playwright run jobs" &&
     (result.outcome !== "passed" ||
       /^build |^Playwright run/.test(result.phase) ||
       stderr) &&
@@ -866,15 +829,18 @@ async function protectBarrierParent(directory, budget) {
 async function removeBarrier(owner) {
   const directory = owner?.barrier?.directory;
   if (!directory) return;
-  // The directory comes only from this runner's mkdtemp. Never recurse.
-  for (const entry of (await ignoringMissing(() => readdir(directory))) ?? []) {
-    if (!/^(ready|release|cancel|ack)(\.[a-f0-9-]{36}\.tmp)?$/.test(entry))
-      throw new Error("Unexpected entry in the owned barrier directory");
-    await ignoringMissing(() => unlink(join(directory, entry)));
+  // Only remove known marker names from directories created by this runner.
+  for (const path of [directory, owner.barrierPending].filter(Boolean)) {
+    for (const entry of (await ignoringMissing(() => readdir(path))) ?? []) {
+      if (!/^(ready|release|cancel|ack)(\.[a-f0-9-]{36}\.tmp)?$/.test(entry))
+        throw new Error("Unexpected entry in the owned barrier directory");
+      await ignoringMissing(() => unlink(join(path, entry)));
+    }
+    await ignoringMissing(() => rmdir(path));
+    ownership.set(path, "removed", { type: "bind-directory" });
   }
-  await ignoringMissing(() => rmdir(directory));
-  ownership.set(directory, "removed", { type: "bind-directory" });
   delete owner.barrier;
+  delete owner.barrierPending;
 }
 
 async function startRuleJobServer(owner, budget) {
@@ -892,6 +858,14 @@ async function startRuleJobServer(owner, budget) {
   budget.signal.throwIfAborted();
   await mkdir(directory, { mode: 0o700 });
   ownership.set(directory, "created", { type: "bind-directory" });
+  const pending = `${directory}.pending`;
+  ownership.set(pending, "intent", { type: "bind-directory" });
+  await ownership.flush();
+  budget.signal.throwIfAborted();
+  // The worker sees only the mounted sibling, never an unpublished decision.
+  await mkdir(pending, { mode: 0o700 });
+  owner.barrierPending = pending;
+  ownership.set(pending, "created", { type: "bind-directory" });
   const user = await barrierUser(directory);
   const barrierOptions = {
     ...options,
@@ -1097,14 +1071,17 @@ async function initialize(database, image, parent) {
     );
   }
 }
-async function browser(discovery, phase, expected, parent = main) {
-  diagnostic.currentPhase = discovery
-    ? "preflight"
-    : phase === "functional"
-      ? "functional"
-      : ["setup", "auth-prep", "template", "control", "finish"].includes(phase)
-        ? phase
-        : "functional";
+async function browser(discovery, phase, expected, parent = main, jobs) {
+  const phaseName = discovery ? "preflight" : phase;
+  const workload = jobs ? "jobs" : phase;
+  if (
+    !discovery &&
+    !["setup", "auth-prep", "functional", "import", "rules", "clear"].includes(
+      phase,
+    )
+  )
+    throw new Error("Unknown browser phase");
+  diagnostic.currentPhase = phaseName;
   if (extended && !discovery) {
     const ready = diagnostic.readiness.at(-1);
     // prepareTemplate has stopped the server. Each clone is checked in waitReady.
@@ -1119,7 +1096,7 @@ async function browser(discovery, phase, expected, parent = main) {
   }
   const reportPath = join(
     outputDirectory,
-    `playwright-${discovery ? "list" : "run"}-${phase}.json`,
+    `playwright-${discovery ? "list" : "run"}-${workload}.json`,
   );
   const eventsPath = `${reportPath}.events.jsonl`;
   const grep = expected?.map((id) => `(?:^|\\s)@case-${id}(?=\\s|$)`).join("|");
@@ -1135,7 +1112,16 @@ async function browser(discovery, phase, expected, parent = main) {
   const playOptions = {
     cwd: npmRoot,
     env: {
-      ...env,
+      ...(jobs
+        ? {
+            ...host,
+            DOCKER_CONFIG: undefined,
+            HOLOTES_BROWSER_PATH: env.HOLOTES_BROWSER_PATH,
+            HOLOTES_E2E_BROWSER_BINARY: env.HOLOTES_E2E_BROWSER_BINARY,
+            HOLOTES_E2E_URL: env.HOLOTES_E2E_URL,
+            ...jobs,
+          }
+        : env),
       ...launcherEnvironment(),
       HOLOTES_E2E_PLAYWRIGHT_REPORT: reportPath,
       ...(!discovery ? { HOLOTES_E2E_DIAGNOSTICS_EVENTS: eventsPath } : {}),
@@ -1182,7 +1168,7 @@ async function browser(discovery, phase, expected, parent = main) {
               : 1),
       parent,
     ),
-    `Playwright ${discovery ? "list" : "run"} ${phase}`,
+    `Playwright ${discovery ? "list" : "run"} ${workload}`,
   );
   const code = result.code;
   const processSummary = {
@@ -1262,6 +1248,12 @@ async function browser(discovery, phase, expected, parent = main) {
       reportState === "valid" &&
       (!report ||
         !Array.isArray(report.tests) ||
+        report.tests.some(
+          (test) =>
+            !test ||
+            !Array.isArray(test.attempts) ||
+            test.attempts.some((attempt) => !attempt),
+        ) ||
         !Array.isArray(report.failureEvents) ||
         !Array.isArray(report.globalErrors) ||
         !["passed", "failed", "timedout", "interrupted", "unknown"].includes(
@@ -1294,8 +1286,7 @@ async function browser(discovery, phase, expected, parent = main) {
     };
     for (const event of report.failureEvents ?? []) {
       const item = report.tests.find((test) => test?.id === event?.id);
-      const attempts = Array.isArray(item?.attempts) ? item.attempts : [];
-      const attempt = attempts.find(
+      const attempt = item?.attempts.find(
         (candidate) => candidate.retry === event?.retry,
       );
       sanitizeFailure(
@@ -1305,14 +1296,9 @@ async function browser(discovery, phase, expected, parent = main) {
         attempt?.status === event?.status ? event?.status : null,
       );
     }
-    for (const item of report.tests ?? [])
-      for (const attempt of Array.isArray(item?.attempts) ? item.attempts : [])
-        sanitizeFailure(
-          attempt?.failure,
-          item?.id,
-          item?.phase,
-          attempt.status,
-        );
+    for (const item of report.tests)
+      for (const attempt of item.attempts)
+        sanitizeFailure(attempt.failure, item.id, item.phase, attempt.status);
     if (malformedObservation) report.collectionFailed = true;
   }
   if (
@@ -1325,7 +1311,6 @@ async function browser(discovery, phase, expected, parent = main) {
   if (reportState === "valid") {
     const shapeOkay = report.tests.every(
       (test) =>
-        test &&
         typeof test.id === "string" &&
         /^[a-z0-9][a-z0-9_-]{0,95}$/.test(test.id) &&
         [
@@ -1337,10 +1322,9 @@ async function browser(discovery, phase, expected, parent = main) {
           "clear",
           "baseline",
         ].includes(test.phase) &&
-        Array.isArray(test.attempts) &&
+        (discovery || test.phase === phase) &&
         test.attempts.every(
           (attempt) =>
-            attempt &&
             ["passed", "failed", "timedOut", "skipped", "interrupted"].includes(
               attempt.status,
             ) &&
@@ -1392,8 +1376,14 @@ async function browser(discovery, phase, expected, parent = main) {
           ? report.tests.some((test) => test.attempts.length !== 0) ||
             report.failureEvents.length !== 0 ||
             report.lastStarted != null
-          : report.tests.some(
-              (test) => test.attempts.at(-1)?.status !== "passed",
+          : report.failureEvents.length !== 0 ||
+            report.tests.some(
+              (test) =>
+                test.attempts.length !== 1 ||
+                test.attempts[0].retry !== 0 ||
+                !test.attempts[0].executed ||
+                test.attempts[0].failure !== null ||
+                test.attempts[0].status !== "passed",
             )))
     )
       reportState = "invalid-schema";
@@ -1407,13 +1397,11 @@ async function browser(discovery, phase, expected, parent = main) {
             /^[a-z0-9][a-z0-9_-]{0,95}$/.test(value),
         )
     : [];
-  const knownMissingIds = expected
-    ? expected.filter((id) => !actualReportIds.includes(id))
-    : [];
   const extraReportCount = expected
     ? actualReportIds.filter((id) => !expected.includes(id)).length
     : 0;
   let lastStartedId =
+    reportState === "valid" &&
     typeof report?.lastStarted === "string" &&
     expected?.includes(report.lastStarted)
       ? report.lastStarted
@@ -1423,6 +1411,38 @@ async function browser(discovery, phase, expected, parent = main) {
   let sidecarTruncated = false;
   let sidecarEvents = [];
   let sidecarLastStarted = null;
+  const recovered = new Map();
+  const recover = (event) => {
+    if (!expected?.includes(event.id)) {
+      sidecarIncomplete = true;
+      return;
+    }
+    const previous = recovered.get(event.id);
+    const start = event.event === "start";
+    if (
+      event.retry !== 0 ||
+      (start ? previous : previous?.status !== "started") ||
+      (!start &&
+        (event.phase !== phase ||
+          typeof event.executed !== "boolean" ||
+          !["passed", "failed", "timedOut", "interrupted", "skipped"].includes(
+            event.status,
+          ) ||
+          (event.status === "passed" && !event.executed) ||
+          (event.status === "skipped" && event.executed) ||
+          (event.failure && ["passed", "skipped"].includes(event.status))))
+    ) {
+      sidecarIncomplete = true;
+      recovered.set(event.id, { status: "unknown", executed: false });
+      return;
+    }
+    recovered.set(
+      event.id,
+      start
+        ? { status: "started", executed: false }
+        : { status: event.status, executed: event.executed },
+    );
+  };
   if (!reportValid) {
     try {
       const info = await lstat(eventsPath);
@@ -1437,6 +1457,8 @@ async function browser(discovery, phase, expected, parent = main) {
           if (!line) continue;
           try {
             const event = JSON.parse(line);
+            if (event.event === "start" || event.event === "end")
+              recover(event);
             if (event.event === "truncated") {
               sidecarIncomplete = true;
               sidecarTruncated = true;
@@ -1488,10 +1510,33 @@ async function browser(discovery, phase, expected, parent = main) {
     report?.tests?.flatMap((test) =>
       Array.isArray(test.attempts) ? test.attempts : [],
     ) ?? [];
-  const testsWithAttempts = report?.tests ?? [];
-  const finalAttempts = testsWithAttempts
-    .map((test) => test.attempts.at(-1))
-    .filter(Boolean);
+  const byId = new Map(report?.tests.map((test) => [test.id, test.attempts]));
+  const results = new Map(
+    (expected ?? []).map((id) => {
+      const entries = byId.get(id);
+      const result = entries
+        ? {
+            status: entries.at(-1)?.status ?? "not-started",
+            executed: entries.some((a) => a.executed),
+          }
+        : (recovered.get(id) ?? { status: "unknown", executed: false });
+      if (!discovery) diagnostic.results[id] = result;
+      return [id, result];
+    }),
+  );
+  // Validate each browser report separately but count all functional owners.
+  if (!discovery && phase === "functional" && selection)
+    for (const id of selection.phases.functional)
+      results.set(
+        id,
+        diagnostic.results[id] ?? { status: "not-started", executed: false },
+      );
+  const finalAttempts = [...results.values()];
+  const unexecutedIds = [...results]
+    .filter(
+      ([, a]) => !a.executed && !["unknown", "started"].includes(a.status),
+    )
+    .map(([id]) => id);
   const failureEvents = report
     ? report.failureEvents.map((event) => ({
         ...event,
@@ -1533,10 +1578,10 @@ async function browser(discovery, phase, expected, parent = main) {
   const reportProjection = {
     state: reportState,
     status: report?.status ?? null,
-    selected: expected?.length ?? null,
-    executed: testsWithAttempts.filter((test) =>
-      test.attempts.some((attempt) => attempt.executed),
-    ).length,
+    selected: expected ? results.size : null,
+    executed: finalAttempts.filter((a) => a.executed).length,
+    started: finalAttempts.filter((a) => a.status === "started").length,
+    unknown: finalAttempts.filter((a) => a.status === "unknown").length,
     passed: finalAttempts.filter(
       (attempt) => attempt.status === "passed" && attempt.executed,
     ).length,
@@ -1545,27 +1590,8 @@ async function browser(discovery, phase, expected, parent = main) {
     ).length,
     skipped: finalAttempts.filter((attempt) => attempt.status === "skipped")
       .length,
-    unexecuted: expected
-      ? Math.max(
-          knownMissingIds.length,
-          expected.filter(
-            (id) =>
-              !report?.tests?.some(
-                (test) =>
-                  test.id === id && test.attempts.some((a) => a.executed),
-              ),
-          ).length,
-        )
-      : null,
-    unexecutedIds: expected
-      ? expected.filter(
-          (id) =>
-            knownMissingIds.includes(id) ||
-            !report?.tests?.some(
-              (test) => test.id === id && test.attempts.some((a) => a.executed),
-            ),
-        )
-      : [],
+    unexecuted: expected ? unexecutedIds.length : null,
+    unexecutedIds,
     lastStarted: lastStartedId,
     extra: reportState === "id-mismatch" ? extraReportCount : 0,
     failures: (report?.tests ?? [])
@@ -1587,13 +1613,6 @@ async function browser(discovery, phase, expected, parent = main) {
       )
       .slice(0, 10000),
   };
-  const phaseName = discovery
-    ? "preflight"
-    : phase === "functional"
-      ? "functional"
-      : ["setup", "auth-prep", "template", "control", "finish"].includes(phase)
-        ? phase
-        : "preflight";
   const fallbackPrimary = () => ({
     kind:
       processSummary.outcome === "timeout"
@@ -1632,7 +1651,11 @@ async function browser(discovery, phase, expected, parent = main) {
       "signaled",
       "interrupted",
     ].includes(processSummary.outcome);
-  const reportFailure = reportValid && report?.status !== "passed";
+  const reportFailure =
+    reportValid &&
+    (report.status !== "passed" ||
+      report.collectionFailed ||
+      report.sidecarTruncated);
   const processFallback = () => ({
     ...fallbackPrimary(),
     kind: processSummary.outcome === "timeout" ? "timeout" : "process",
@@ -1660,7 +1683,10 @@ async function browser(discovery, phase, expected, parent = main) {
       .map(asPrimary),
     expected,
     evidenceComplete:
-      reportValid && !sidecarIncomplete && !report?.collectionFailed,
+      reportValid &&
+      !sidecarIncomplete &&
+      !report?.collectionFailed &&
+      !report?.sidecarTruncated,
     truncated: report?.sidecarTruncated === true || sidecarTruncated,
     evidenceCode:
       reportState !== "valid"
@@ -1669,7 +1695,7 @@ async function browser(discovery, phase, expected, parent = main) {
           : reportState === "unreadable"
             ? "report-unreadable"
             : "report-invalid"
-        : sidecarIncomplete
+        : sidecarIncomplete || report.sidecarTruncated
           ? "sidecar-incomplete"
           : report?.collectionFailed
             ? "diagnostics-incomplete"
@@ -1678,7 +1704,7 @@ async function browser(discovery, phase, expected, parent = main) {
   if (
     !discovery &&
     (result.outcome !== "passed" ||
-      !reportValid ||
+      !diagnostic.playwright.evidenceComplete ||
       report.status !== "passed" ||
       attempts.some((a) =>
         ["failed", "timedOut", "interrupted"].includes(a.status),
@@ -1723,17 +1749,9 @@ async function browser(discovery, phase, expected, parent = main) {
     error.cause = { process: processSummary, report: reportState };
     throw error;
   }
-  if (!discovery) {
-    if (report.collectionFailed) diagnostic.collectionFailed = true;
-    for (const test of report.tests) {
-      const attempts = test.attempts;
-      diagnostic.results[test.id] = {
-        executed: attempts.some((attempt) => attempt.executed),
-        status: attempts.at(-1)?.status ?? "skipped",
-      };
-    }
-  }
+  if (report.collectionFailed) diagnostic.collectionFailed = true;
   if (
+    !diagnostic.playwright.evidenceComplete ||
     result.outcome !== "passed" ||
     report.status !== "passed" ||
     (!discovery &&
@@ -1766,35 +1784,108 @@ function installedState(budget) {
 }
 async function waitReady(database, image, budget = stage(60_000, main), owner) {
   budget = { ...budget, infrastructure: true };
+  const linux = process.platform === "linux";
   let first;
   let expected = owner?.server;
+  let binding;
+  let peers;
+  let pending = false;
+  const checkBinding = async ({ address, networks }) => {
+    const ca = await engineCommand(
+      stage(3500, budget),
+      [
+        "exec",
+        webContainer,
+        "cat",
+        "/data/caddy/pki/authorities/local/root.crt",
+      ],
+      "read CA from owned web container",
+    );
+    const current = [
+      engine.id,
+      webContainer,
+      dbContainer,
+      origin,
+      address,
+      ca,
+      networks?.join(" "),
+    ];
+    binding ??= current;
+    if (!ca || current.some((value, i) => value !== binding[i]))
+      throw new Error("Readiness binding changed");
+    return ca;
+  };
+  const networkReady = async ({ container, networks }) => {
+    const observed = await serverNetworkReadiness(
+      container,
+      networks,
+      budget,
+      engineCommand,
+    );
+    peers ??= observed.peers;
+    if (peers !== observed.peers)
+      throw new Error("Server network peers changed during readiness");
+    pending = !observed.ready;
+    return observed.ready;
+  };
+  const started = Date.now();
   for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (attempt && !budget.signal.aborted)
+      await delay(500, undefined, { signal: budget.signal }).catch(() => {});
+    if (budget.signal.aborted) break;
+    const retry = (reason, requestId) => {
+      first ??= new Error("HTTPS readiness: " + reason);
+      (diagnostic.readinessRetries ??= []).push({
+        correlation: budget.trace?.correlation,
+        epoch: owner?.epoch,
+        requestId,
+        attempt: attempt + 1,
+        reason,
+        elapsedMs: Date.now() - started,
+      });
+    };
     try {
       await resolveWebPort(budget);
-      const { container, address } = await backendIdentity(
+      const backend = await backendIdentity(
         database,
         image,
         budget,
+        false,
+        linux,
       );
+      const { container, address } = backend;
       expected ??= container;
       if (expected !== container)
         throw new Error("Backend changed during scenario readiness");
       if (owner) owner.server ??= container;
-      const ca = await engineCommand(
-        stage(3500, budget),
-        [
-          "exec",
-          webContainer,
-          "cat",
-          "/data/caddy/pki/authorities/local/root.crt",
-        ],
-        "read CA from owned web container",
-      );
-      const readiness = await trustedHealth(
-        `${origin}/health/ready`,
-        ca,
-        budget.signal,
-      );
+      const ca = await checkBinding(backend);
+      if (linux && !(await networkReady(backend))) continue;
+      let readiness;
+      try {
+        readiness = await trustedHealth(
+          `${origin}/health/ready`,
+          ca,
+          budget.signal,
+        );
+      } catch (error) {
+        if (
+          budget.signal.aborted ||
+          !["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(error.code)
+        )
+          throw error;
+        retry(error.code);
+        continue;
+      }
+      if (readiness.status === 200) {
+        let payload;
+        try {
+          payload = JSON.parse(readiness.body);
+        } catch {
+          throw new Error("Invalid readiness JSON");
+        }
+        if (payload?.status !== "ready" || Object.keys(payload).length !== 1)
+          throw new Error("Invalid readiness payload");
+      }
       const temporary =
         readiness.status === 503 &&
         readiness.body === '{"code":"database_unavailable"}';
@@ -1805,46 +1896,41 @@ async function waitReady(database, image, budget = stage(60_000, main), owner) {
         throw new Error(
           `HTTPS readiness returned HTTP ${readiness.status} without a valid readiness proof`,
         );
-      const event = await execute(
-        docker,
-        dockerArgs(["logs", "--tail", "200", container]),
-        options,
-        budget,
-        "read backend readiness evidence",
-      );
-      if (event.outcome !== "passed") throw commandError(event);
-      const matches = `${event.stdout}\n${event.stderr}`
-        .split(/\r?\n/)
-        .some((line) => {
-          try {
-            const log = JSON.parse(line);
-            return (
-              log.fields?.message === "http response" &&
-              log.fields.status === readiness.status &&
-              (log.span?.request_id === readiness.requestId ||
-                log.spans?.some(
-                  (span) => span.request_id === readiness.requestId,
-                ))
-            );
-          } catch {
-            return false;
-          }
-        });
+      let matches = false;
+      for (let read = 0; read < 3 && !matches; read++) {
+        if (read) await delay(100, undefined, { signal: budget.signal });
+        const event = await execute(
+          docker,
+          dockerArgs(["logs", "--tail", "200", container]),
+          options,
+          budget,
+          "read backend readiness evidence",
+        );
+        if (event.outcome !== "passed") throw commandError(event);
+        matches = `${event.stdout}\n${event.stderr}`
+          .split(/\r?\n/)
+          .some((line) => {
+            try {
+              const log = JSON.parse(line);
+              return (
+                log.fields?.message === "http response" &&
+                log.fields.status === readiness.status &&
+                (log.span?.request_id === readiness.requestId ||
+                  log.spans?.some(
+                    (span) => span.request_id === readiness.requestId,
+                  ))
+              );
+            } catch {
+              return false;
+            }
+          });
+      }
       if (!matches)
         throw new Error(
           "HTTPS response has no matching event in the owned backend",
         );
       if (temporary) {
-        first ??= new Error(
-          "HTTPS readiness returned HTTP 503 database_unavailable",
-        );
-        (diagnostic.readinessRetries ??= []).push({
-          correlation: budget.trace?.correlation,
-          epoch: owner?.epoch,
-          requestId: readiness.requestId,
-          attempt: attempt + 1,
-          reason: "database_unavailable",
-        });
+        retry("database_unavailable", readiness.requestId);
       } else {
         const connection = await boundedSql(
           budget,
@@ -1853,7 +1939,13 @@ async function waitReady(database, image, budget = stage(60_000, main), owner) {
               AND usename='holotes_runtime' AND backend_type='client backend'
               AND client_addr='${address}'::inet)`,
         );
-        const confirmed = await backendIdentity(database, image, budget);
+        const confirmed = await backendIdentity(
+          database,
+          image,
+          budget,
+          false,
+          linux,
+        );
         await resolveWebPort(budget);
         if (
           connection !== "t" ||
@@ -1863,6 +1955,13 @@ async function waitReady(database, image, budget = stage(60_000, main), owner) {
           throw new Error(
             "Backend changed or has no matching PostgreSQL connection",
           );
+        if (linux) {
+          await checkBinding(confirmed);
+          if (!(await networkReady(confirmed)))
+            throw new Error(
+              "Server network interfaces lost readiness before admission",
+            );
+        }
         if (diagnostic.baselineX100) {
           const confirmed = await isolation.verify(
             budget,
@@ -1891,10 +1990,13 @@ async function waitReady(database, image, budget = stage(60_000, main), owner) {
       if (!first) throw error;
       throw new AggregateError([first, error], "Stand readiness failed");
     }
-    if (budget.signal.aborted) break;
-    await delay(500, undefined, { signal: budget.signal }).catch(() => {});
   }
-  throw new Error("The disposable HTTPS stand is not ready", { cause: first });
+  throw new Error(
+    pending
+      ? "Server network interfaces did not become ready"
+      : "The disposable HTTPS stand is not ready",
+    { cause: first },
+  );
 }
 async function waitDatabase() {
   diagnostic.currentPhase = "readiness";
@@ -2188,7 +2290,13 @@ async function migrateDatabase(budget, database, ledger) {
   await assertLedger(budget, database, ledger);
 }
 
-async function backendIdentity(database, image, budget, stopped = false) {
+async function backendIdentity(
+  database,
+  image,
+  budget,
+  stopped = false,
+  observeNetworks = false,
+) {
   knownDatabase(database);
   if (!stopped)
     await assertEngine(
@@ -2216,6 +2324,15 @@ async function backendIdentity(database, image, budget, stopped = false) {
     ],
     "list scenario backend",
   );
+  const networkFields = observeNetworks
+    ? " {{len .NetworkSettings.Networks}}" +
+      ["database", "web"]
+        .map(
+          (network) =>
+            ` {{with index .NetworkSettings.Networks "${id}_${network}"}}{{.NetworkID}} {{.EndpointID}}{{end}}`,
+        )
+        .join("")
+    : "";
   const details = await inspectServiceImage(
     "server",
     image,
@@ -2223,7 +2340,7 @@ async function backendIdentity(database, image, budget, stopped = false) {
     container,
     stopped
       ? "{{.State.Status}} {{.State.Pid}}"
-      : `{{.State.Status}} {{with index .NetworkSettings.Networks "${id}_database"}}{{.IPAddress}}{{end}} {{with index .NetworkSettings.Networks "${id}_web"}}{{.NetworkID}}{{end}}{{range .Config.Env}}{{if or (eq . "HOLOTES_DB_NAME=${database}") (eq . "HOLOTES_DB_HOST=db") (eq . "HOLOTES_WEB_ORIGIN=${origin}")}} {{.}}{{end}}{{end}}`,
+      : `{{.State.Status}} {{with index .NetworkSettings.Networks "${id}_database"}}{{.IPAddress}}{{end}} {{with index .NetworkSettings.Networks "${id}_web"}}{{.NetworkID}}{{end}}{{range .Config.Env}}{{if or (eq . "HOLOTES_DB_NAME=${database}") (eq . "HOLOTES_DB_HOST=db") (eq . "HOLOTES_WEB_ORIGIN=${origin}")}} {{.}}{{end}}{{end}}${networkFields}`,
   );
   if (stopped) {
     if (details.join(" ") !== "exited 0")
@@ -2231,6 +2348,7 @@ async function backendIdentity(database, image, budget, stopped = false) {
     return { container };
   }
   const [status, address, webNetwork, ...bindings] = details;
+  const networks = observeNetworks ? bindings.splice(-5) : undefined;
   if (
     status !== "running" ||
     !isIP(address) ||
@@ -2242,13 +2360,15 @@ async function backendIdentity(database, image, budget, stopped = false) {
     throw new Error(
       "Backend database or origin binding differs from the launch plan",
     );
-  return { container, address };
+  return observeNetworks
+    ? { container, address, networks }
+    : { container, address };
 }
 async function prepareTemplate() {
   const budget = stage(90_000, main);
   budget.infrastructure = true;
   const sql = (database, statement) => boundedSql(budget, database, statement);
-  await stopScenarioServer(stage(stopBudgetMs, budget));
+  await requireGracefulStop(stage(stopBudgetMs, budget));
   ownership.set(observerRole, "intent", { type: "postgres-role" });
   await ownership.mutate("create fixture observer", observerRole, () =>
     sql(
@@ -2403,7 +2523,7 @@ async function cleanupScenario(owner, budget) {
   }
   try {
     const stopMs = Math.max(0, budget.deadline - performance.now() - 6000);
-    await stopScenarioServer(
+    await requireGracefulStop(
       stage(Math.min(stopBudgetMs, stopMs), budget),
       owner.handle?.server ?? owner.server,
       owner,
@@ -2471,6 +2591,11 @@ async function cleanupScenario(owner, budget) {
       errors,
       `Cleanup of scenario ${owner.generation} failed`,
     );
+}
+
+async function requireGracefulStop(budget, requiredContainer, owner) {
+  if (!(await stopScenarioServer(budget, requiredContainer, owner)))
+    throw new Error("Unconfirmed graceful shutdown");
 }
 
 async function stopScenarioServer(budget, requiredContainer, owner = {}) {
@@ -2545,6 +2670,13 @@ async function stopScenarioServer(budget, requiredContainer, owner = {}) {
   };
   const stopped = ({ status, pid }) =>
     pid === 0 && ["created", "exited", "dead"].includes(status);
+  const before = owner.stopped ? [] : await states();
+  if (
+    !owner.stopped &&
+    requiredContainer &&
+    (before.length !== 1 || before[0].container !== requiredContainer)
+  )
+    throw new Error("Backend changed before shutdown");
   let gracefulError;
   if (!owner.stopped) {
     try {
@@ -2599,12 +2731,29 @@ async function stopScenarioServer(budget, requiredContainer, owner = {}) {
         ))
     )
       throw new Error("Owned server is still running");
+    const [exit] = observed;
+    const clean =
+      !gracefulError &&
+      !forced.length &&
+      observed.length === 1 &&
+      exit.status === "exited" &&
+      exit.pid === 0 &&
+      exit.exitCode === 0 &&
+      (owner.stopped
+        ? owner.cleanStop === exit.container
+        : before.length === 1 &&
+          before[0].container === exit.container &&
+          before[0].status === "running" &&
+          before[0].pid > 0);
+    owner.cleanStop = clean ? exit.container : undefined;
     (diagnostic.backendStops ??= []).push({
+      before,
       forced,
       observed,
-      graceful: !gracefulError && !forced.length,
+      graceful: clean,
     });
     inspected("passed");
+    return clean;
   } catch (error) {
     inspected("failed");
     if (gracefulError)
@@ -2807,21 +2956,62 @@ async function readSqlRequest(req, signal) {
   }
 }
 
-async function startControl() {
-  const token = fixture();
+async function readBarrierSignal(owner, budget) {
+  const container = owner.handle?.server;
+  if (
+    !owner.barrier ||
+    owner.cleanStop !== container ||
+    !/^[a-f0-9]{64}$/.test(container ?? "")
+  )
+    throw new Error("Cannot bind signal evidence to the stopped server");
+  const result = await execute(
+    docker,
+    dockerArgs(["logs", container]),
+    options,
+    budget,
+    "read rule barrier signal",
+  );
+  if (result.outcome !== "passed")
+    throw new Error("Could not read rule barrier signal evidence");
+  const events = [];
+  for (const stream of [result.stdout, result.stderr]) {
+    for (const line of stream.split(/\r?\n/)) {
+      let fields;
+      try {
+        fields = JSON.parse(line)?.fields;
+      } catch {
+        continue;
+      }
+      if (fields?.message === "rule barrier termination signal")
+        events.push(fields);
+    }
+  }
+  if (
+    events.length !== 1 ||
+    events[0].run_id !== owner.barrier.runId ||
+    typeof events[0].signal_id !== "string" ||
+    !uuidPattern.test(events[0].signal_id)
+  )
+    throw new Error("Missing or unrelated rule barrier signal evidence");
+  return events[0].signal_id;
+}
+
+async function startControl(listen = true) {
   lifecycle = new ScenarioControl(
     id,
     {
       open: openScenario,
       close: closeScenario,
       query: scenarioSql,
-      async stop(owner, budget) {
+      async stop(owner, budget, observeSignal) {
         owner.ready = false;
         await measured(owner, "drain", budget, () =>
           drainScenarioSql(owner, budget),
         );
-        await stopScenarioServer(budget, owner.handle?.server, owner);
+        await requireGracefulStop(budget, owner.handle?.server, owner);
         owner.stopped = true;
+        if (observeSignal)
+          return { signalId: await readBarrierSignal(owner, budget) };
       },
       async restart(owner, budget) {
         owner.ready = false;
@@ -2829,6 +3019,7 @@ async function startControl() {
           drainScenarioSql(owner, budget),
         );
         owner.stopped = false;
+        owner.cleanStop = undefined;
         await startScenarioBackend(
           owner,
           budget,
@@ -2875,6 +3066,8 @@ async function startControl() {
     },
     main.signal,
   );
+  if (!listen) return;
+  const token = fixture();
   control = createControlServer(
     { requestTimeout: 2500, headersTimeout: 2500 },
     async (req, res) => {
@@ -2980,8 +3173,91 @@ async function startControl() {
   env.HOLOTES_E2E_CONTROL = `http://127.0.0.1:${control.address().port}`;
   env.HOLOTES_E2E_CONTROL_TOKEN = token;
 }
+async function infrastructure(name, parent) {
+  diagnostic.playwright = undefined;
+  const start = performance.now();
+  const result = (diagnostic.results[name] = {
+    executed: true,
+    status: "started",
+  });
+  const observe = async (operation, from, generation) => {
+    if (x1)
+      await appendFile(
+        eventFile,
+        JSON.stringify({
+          scenario: name,
+          operation,
+          generation,
+          retry: 0,
+          durationMs: performance.now() - from,
+          outcome: generation ? "passed" : result.status,
+          assertion: generation ? undefined : result.assertion,
+          lost:
+            !generation && ["timedOut", "interrupted"].includes(result.status),
+        }) + "\n",
+      );
+  };
+  async function command(parentBudget, ...args) {
+    const budget = stage(
+      name === "c2-bootstrap-errors"
+        ? 20000
+        : name === "c2-clone-isolation"
+          ? 12000
+          : 10000,
+      parentBudget,
+    );
+    await assertEngine(docker, engine, options, budget);
+    const output = await execute(
+      docker,
+      dockerArgs(args),
+      {
+        env: {
+          ...host,
+          HOLOTES_DB_MIGRATOR_PASSWORD: env.HOLOTES_DB_MIGRATOR_PASSWORD,
+        },
+      },
+      budget,
+      name,
+    );
+    if (output.outcome !== "passed")
+      throw Object.assign(processError(output), { stderr: output.stderr });
+    return output;
+  }
+  try {
+    await runCheck(name, {
+      ruleJobImage,
+      lifecycle,
+      ownership,
+      cleanupErrors: secondaryErrors,
+      env,
+      engine,
+      origin,
+      command,
+      sqlCommand,
+      backend: backendIdentity,
+      parent,
+      observe,
+    });
+    result.status = "passed";
+  } catch (error) {
+    diagnostic.failedCheckId = name;
+    result.assertion =
+      error.code === "ERR_ASSERTION" || error.matcherResult?.pass === false;
+    result.status =
+      error.name === "TimeoutError"
+        ? "timedOut"
+        : parent.signal.aborted
+          ? "interrupted"
+          : "failed";
+    // Keep SQL, container output and compared values out of the report.
+    throw new Error("Infrastructure check failed: " + name);
+  } finally {
+    await observe("scenario", start);
+  }
+}
+
 async function exerciseUi() {
-  const { phases } = selection;
+  const phases = { ...selection.phases };
   diagnostic.currentPhase = "setup";
   await browser(false, "setup", phases.setup);
   if (!phases["auth-prep"]) return;
@@ -3000,7 +3276,7 @@ async function exerciseUi() {
     const before = await installedState(budget);
     // The worker is part of this server process. Require its exact prior
     // container to have exited and every client of this DB to have drained.
-    await stopScenarioServer(stage(stopBudgetMs, budget), old);
+    await requireGracefulStop(stage(stopBudgetMs, budget), old);
     await migrateDatabase(budget, standDatabase, currentLedger);
     env.HOLOTES_E2E_RUNTIME_ID = runtimeImage;
     await composeContract(
@@ -3108,15 +3384,55 @@ async function exerciseUi() {
   await waitReady(standDatabase, runtimeImage);
   diagnostic.currentPhase = "auth-prep";
   await browser(false, "auth-prep", phases["auth-prep"]);
+  const jobs = (phases.functional ?? []).filter((id) =>
+    jobStories.includes(id),
+  );
+  if (jobs.length) {
+    phases.functional = phases.functional.filter(
+      (id) => !jobStories.includes(id),
+    );
+    diagnostic.currentPhase = "functional";
+    diagnostic.jobs = "started";
+    diagnostic.playwright = undefined;
+    try {
+      await runJobs(
+        jobs,
+        {
+          engine,
+          cli: docker,
+          host,
+          runtime: runtimeImage,
+          web: webImage,
+          rows: currentLedger.rows,
+          cleanupErrors: secondaryErrors,
+        },
+        main,
+        browser,
+      );
+      if (secondaryErrors.length) throw new Error("Unconfirmed job cleanup");
+    } catch {
+      // Assertions against private SQL, browser and Docker data must stay local.
+      diagnostic.jobs = "failed";
+      throw new Error("Isolated job acceptance failed");
+    }
+    diagnostic.jobs = "passed";
+  }
   const workload = ["functional", "import", "rules", "clear"].filter(
-    (phase) => phases[phase],
+    (phase) => phases[phase]?.length,
   );
   if (!workload.length) return;
   diagnostic.currentPhase = "template";
   await prepareTemplate();
   diagnostic.currentPhase = "control";
   sqlEngine = await prepareSqlEngine(engine, main, diagnostic);
-  await startControl();
+  await startControl(
+    workload
+      .flatMap((phase) => phases[phase])
+      .some(
+        (id) =>
+          !Object.hasOwn(checks, id) || id === "c2-handle" || id === "c2-close",
+      ),
+  );
   // Benchmarks run after functional assertions that inspect the first audit page.
   const parent = {
     deadline: main.deadline,
@@ -3125,10 +3441,16 @@ async function exerciseUi() {
   for (const phase of workload) {
     let failure;
     try {
-      diagnostic.currentPhase = "functional";
-      await browser(false, phase, phases[phase], parent);
+      diagnostic.currentPhase = phase;
+      const ids = phases[phase];
+      for (const name of ids.filter((id) => Object.hasOwn(checks, id)))
+        await infrastructure(name, parent);
+      const browserIds = ids.filter((id) => !Object.hasOwn(checks, id));
+      if (browserIds.length) await browser(false, phase, browserIds, parent);
     } catch (error) {
-      failure = phaseFailure.signal.reason ?? error;
+      failure = diagnostic.failedCheckId
+        ? error
+        : (phaseFailure.signal.reason ?? error);
       diagnostic.failurePhase ??= diagnostic.currentPhase;
     }
     try {
@@ -3457,12 +3779,20 @@ async function preflight() {
         throw new Error("Unrecognized Playwright version");
       return version.slice("Version ".length);
     });
-    const inventory = await check("discovery", async () =>
-      (await browser(true, "all", undefined, budget)).map(({ id, phase }) => ({
-        id,
-        phase,
-      })),
-    );
+    const inventory = await check("discovery", async () => {
+      const tests = await browser(true, "all", undefined, budget);
+      if (
+        jobStories.some(
+          (id) =>
+            !tests.some(
+              (t) => t.id === id && t.phase === "functional" && t.jobStory,
+            ),
+        ) ||
+        tests.some((t) => Boolean(t.jobStory) !== jobStories.includes(t.id))
+      )
+        throw new Error("Unexpected job story inventory");
+      return inventoryWithChecks(tests);
+    });
     if (x1) {
       await check("diagnostic-inventory", async () => {
         const { verifyBudgets, classify } = await import("./e2e-budgets.mjs");
@@ -3479,7 +3809,8 @@ async function preflight() {
     diagnostic.results = {};
     for (const [phase, ids] of Object.entries(selection.phases))
       await check(`selection-${phase}`, async () => {
-        await browser(true, phase, ids, budget);
+        const browserIds = ids.filter((id) => !Object.hasOwn(checks, id));
+        if (browserIds.length) await browser(true, phase, browserIds, budget);
         return ids;
       });
     if (selection.phases.import) {
@@ -3882,10 +4213,10 @@ try {
   const cleanup = stage(110_000);
   checkpoint("cleanup");
   let drained = true;
-  if (control) {
+  if (lifecycle) {
     const pending = lifecycle.freeze();
-    const closed = new Promise((resolve) => control.close(resolve));
-    control.closeAllConnections();
+    const closed = control && new Promise((resolve) => control.close(resolve));
+    control?.closeAllConnections();
     const drain = new AbortController();
     const drainBudget = stage(2500, cleanup);
     try {
@@ -3904,7 +4235,8 @@ try {
           throw new Error("Controller drain timed out");
         }),
       ]);
-      ownership.set("control", "removed", { type: "http-listener" });
+      if (control)
+        ownership.set("control", "removed", { type: "http-listener" });
     } catch (error) {
       drained = false;
       reportCleanupError(error);
@@ -4052,12 +4384,14 @@ try {
       selected,
       executed: selected.filter((id) => results[id]?.executed),
       passed: selected.filter((id) => results[id]?.status === "passed"),
-      failed: selected.filter(
-        (id) =>
-          results[id] && !["passed", "skipped"].includes(results[id].status),
+      failed: selected.filter((id) =>
+        ["failed", "timedOut", "interrupted"].includes(results[id]?.status),
       ),
-      skipped: selected.filter(
-        (id) => !results[id] || results[id].status === "skipped",
+      skipped: selected.filter((id) => results[id]?.status === "skipped"),
+      started: selected.filter((id) => results[id]?.status === "started"),
+      unknown: selected.filter((id) => results[id]?.status === "unknown"),
+      notStarted: selected.filter(
+        (id) => !results[id] || results[id].status === "not-started",
       ),
     };
   }

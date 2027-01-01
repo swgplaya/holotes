@@ -516,6 +516,7 @@ async function exerciseRunnerBrowser({
   expected,
   outcome = "passed",
   sidecar = null,
+  savePublic = false,
 }) {
   const outputDirectory = await mkdtemp(
     join(tmpdir(), "holotes-runner-contract-"),
@@ -579,6 +580,32 @@ async function exerciseRunnerBrowser({
         diagnostic: localDiagnostic,
       };
     } catch (error) {
+      if (savePublic) {
+        Object.assign(context, {
+          failure: error,
+          publicDiagnosticName: () => "e2e",
+          process: {
+            env: {},
+            version: process.version,
+            platform: process.platform,
+            arch: process.arch,
+          },
+          ownership: { unresolved: () => [] },
+          finalCleanupErrors: [],
+          standAttempted: false,
+          runtimeImage: null,
+          webImage: null,
+          plan: {},
+          writeDiagnostic,
+        });
+        await new Script(
+          `(${runnerFunction(source, "savePublicDiagnostic")})()`,
+        ).runInContext(context);
+        const saved = JSON.parse(
+          await readFile(join(outputDirectory, "diagnostics-v1.json"), "utf8"),
+        );
+        return { error, diagnostic: localDiagnostic, saved };
+      }
       return { error, diagnostic: localDiagnostic };
     }
   } finally {
@@ -1890,8 +1917,14 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
       [1, "passed", true],
     ],
   );
-  assert.equal(report.failureEvents[0].id, id);
-  assert.equal(report.failureEvents[0].sequence, 1);
+  assert.equal(report.tests[0].attempts[1].failure, null);
+  assert.deepEqual(
+    report.failureEvents.map((event) => [event.id, event.sequence]),
+    [
+      [id, 1],
+      [null, 2],
+    ],
+  );
   assert.equal(
     report.failureEvents[0].sequence,
     report.tests[0].attempts[0].failure.sequence,
@@ -1903,11 +1936,26 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     .map(JSON.parse);
   assert.deepEqual(
     events.map((event) => event.event),
-    ["start", "end", "start", "global"],
+    ["start", "end", "start", "end", "global"],
+  );
+  assert.deepEqual(
+    events.slice(0, 4).map((event) => event.retry),
+    [0, 0, 1, 1],
   );
   assert.equal(events[1].failure.id, id);
   assert.equal(events[1].sequence, 1);
   assert.equal(events[1].failure.sequence, 1);
+  assert.deepEqual(events[3], {
+    event: "end",
+    id,
+    phase: "functional",
+    retry: 1,
+    status: "passed",
+    executed: true,
+    durationMs: 4,
+    failure: null,
+    sequence: null,
+  });
   assert.equal(events.at(-1).failure.id, null);
 });
 
@@ -2450,7 +2498,14 @@ $DbContainer='db-id'; $script:db='db-id'; $TimeZoneCase=$null; $VerifyImage='${d
 $owned=[Collections.Generic.List[object]]::new(); $script:ciPrimary=$null; $script:ciPrimaryProcess=$null; $script:ciReport=$null; $script:ciPhase='foundation'
 function Set-CiPhase([string]$Phase) { $script:ciPhase=$Phase }
 function Admin-Sql { return '' }; function Db-Sql { return '' }; function Compose { return '' }; function Start-Database {}
-function Invoke-Probe { return $env:HOLOTES_CARGO_OUTPUT }
+function Assert-PinnedEngine {}
+function Engine {}
+function Invoke-Probe([string[]]$Arguments,[int]$Ms,[string]$FailureName) {
+    if ($FailureName -eq 'paired_session_isolation') {
+        Assert ($Arguments -contains 'HOLOTES_TEST_DB_PORT=5433' -and $Arguments -contains 'HOLOTES_TEST_PEER_PORT=5434') 'Missing paired clusters'
+    }
+    return $env:HOLOTES_CARGO_OUTPUT.Replace('postgres_foundation',$FailureName)
+}
 Test-RustPostgres 'db-id'
 `;
   const { stdout } = await runPowerShell(script, {
@@ -2462,7 +2517,488 @@ Test-RustPostgres 'db-id'
   assert.equal(
     stdout.replaceAll("\r\n", "\n").split("\n").filter(Boolean).join("\n") +
       "\n",
-    "test postgres_foundation ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s\n",
+    ["postgres_foundation", "paired_session_isolation"]
+      .map(
+        (name) =>
+          `test ${name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s\n`,
+      )
+      .join(""),
   );
   assert.doesNotMatch(stdout, /private-canary/);
+});
+
+const runnerSource = () =>
+  readFile(new URL("./e2e.mjs", import.meta.url), "utf8");
+
+test("Runner evidence D1: successful stop command cannot hide an abnormal exit", async () => {
+  const id = "a".repeat(64);
+  const diagnostic = {};
+  let running = true;
+  const stop = runInNewContext(
+    `(${runnerFunction(await runnerSource(), "stopScenarioServer")})`,
+    {
+      diagnostic,
+      id,
+      docker: {},
+      engine: {},
+      options: {},
+      performance,
+      assertEngine: () => {},
+      stage: () => ({ deadline: performance.now() + 10000 }),
+      measured: (_owner, _phase, _budget, action) => action(),
+      beginPhase: () => () => {},
+      boundedCompose: () => {
+        running = false;
+      },
+      engineCommand: (_budget, [cmd]) => {
+        if (cmd === "ps") return id;
+        assert.equal(cmd, "inspect");
+        return id + (running ? " running 0 42" : " exited 137 0");
+      },
+    },
+  );
+  await stop({ deadline: performance.now() + 20000 }, id);
+  const record = diagnostic.backendStops.at(-1);
+  assert.equal(record.observed[0].exitCode, 137);
+  assert.equal(record.graceful, false);
+});
+
+test("Runner evidence D2: loss of primary report preserves completed and unfinished attempts", async () => {
+  const reporter = new AcceptanceReporter();
+  const events = [];
+  reporter.appendSidecar = (event) => events.push(event);
+  const expected = ["identity-two-devices", "identity-revoke-focus"];
+  reporter.tests = expected.map((id) => ({
+    id,
+    phase: "functional",
+    test: {},
+  }));
+  const result = {
+    workerIndex: 0,
+    retry: 0,
+    status: "passed",
+    duration: 12,
+    steps: [],
+    errors: [],
+  };
+  reporter.onTestBegin(reporter.tests[0].test, result);
+  reporter.onTestEnd(reporter.tests[0].test, result);
+  reporter.onTestBegin(reporter.tests[1].test, result);
+  const { diagnostic, error } = await exerciseRunnerBrowser({
+    source: await runnerSource(),
+    discovery: false,
+    expected,
+    report: null,
+    sidecar: events.map((event) => JSON.stringify(event) + "\n").join(""),
+  });
+  assert.match(error.message, /report invalid-schema/);
+  assert.deepEqual(
+    expected.map((id) => diagnostic.results[id]?.status),
+    ["passed", "started"],
+  );
+  assert.equal(diagnostic.playwright.report.passed, 1);
+  assert.equal(diagnostic.playwright.report.unexecuted, 0);
+});
+
+test("Runner evidence D2: import requires a matching, intact attempt", async (t) => {
+  const id = "case-one";
+  const options = {
+    source: await runnerSource(),
+    discovery: false,
+    phase: "import",
+    expected: [id],
+    sidecar: JSON.stringify({ event: "start", id, retry: 0 }) + "\n",
+  };
+  const item = {
+    id,
+    phase: "import",
+    attempts: [
+      {
+        status: "passed",
+        executed: true,
+        retry: 0,
+        durationMs: 1,
+        failure: null,
+      },
+    ],
+  };
+  const report = {
+    status: "passed",
+    tests: [item],
+    globalErrors: [],
+    failureEvents: [],
+    lastStarted: id,
+    collectionFailed: false,
+    sidecarTruncated: false,
+  };
+  const valid = await exerciseRunnerBrowser({ ...options, report });
+  assert.ifError(valid.error);
+  assert.equal(valid.diagnostic.results[id].status, "passed");
+
+  for (const [name, entry] of [
+    ["wrong phase", { ...item, phase: "functional" }],
+    ["null test", null],
+    ["null attempt", { ...item, attempts: [null] }],
+  ]) {
+    await t.test(name, async () => {
+      const { error, diagnostic } = await exerciseRunnerBrowser({
+        ...options,
+        report: { ...report, tests: [entry] },
+      });
+      assert.match(error?.message ?? "PASS", /report invalid-schema/);
+      assert.equal(diagnostic.playwright.evidenceComplete, false);
+      assert.equal(diagnostic.results[id].status, "started");
+    });
+  }
+});
+
+test("Runner evidence D4: workload phase and counts survive public save", async (t) => {
+  const source = await runnerSource();
+  for (const phase of ["functional", "import", "rules", "clear"]) {
+    await t.test(phase, async () => {
+      const { diagnostic, error, saved } = await exerciseRunnerBrowser({
+        source,
+        discovery: false,
+        phase,
+        expected: ["case-one", "case-two"],
+        report: null,
+        sidecar: '{"event":"start","id":"case-one","retry":0}\n',
+        savePublic: true,
+      });
+      assert.match(error.message, /report invalid-schema/);
+      assert.equal(diagnostic.currentPhase, phase);
+      assert.equal(diagnostic.playwright.phase, phase);
+      assert.equal(diagnostic.playwright.report.started, 1);
+      assert.equal(diagnostic.playwright.report.unknown, 1);
+      assert.deepEqual(
+        {
+          phase: saved.phase,
+          started: saved.report.started,
+          unknown: saved.report.unknown,
+        },
+        { phase, started: 1, unknown: 1 },
+      );
+    });
+  }
+});
+
+async function readinessProbe(
+  responses,
+  {
+    cancel = false,
+    changed = false,
+    platform = "win32",
+    networkStates = [],
+    replacedEndpointAt = 0,
+    pendingBudgetMs = 30_000,
+    cancelOnDelay = false,
+  } = {},
+) {
+  const requestId = "a".repeat(32);
+  const ready = { status: 200, body: '{"status":"ready"}', requestId };
+  let calls = 0,
+    status,
+    checks = 0,
+    observations = 0,
+    elapsed = 0;
+  const events = [];
+  const diagnostic = {};
+  const signal = { aborted: false };
+  const budget = { signal, deadline: pendingBudgetMs };
+  const owner = {};
+  const wait = runInNewContext(
+    `(${runnerFunction(await runnerSource(), "waitReady")})`,
+    {
+      diagnostic,
+      process: { platform },
+      origin: "https://localhost",
+      webContainer: "web",
+      dbContainer: "db",
+      engine: { id: "engine" },
+      docker: {},
+      options: {},
+      dockerArgs: (a) => a,
+      stage: () => ({}),
+      resolveWebPort: () => {},
+      engineCommand: () => {
+        events.push("ca");
+        return "ca";
+      },
+      backendIdentity: (
+        _database,
+        _image,
+        parent,
+        stopped,
+        observeNetworks,
+      ) => {
+        assert.equal(parent.deadline, pendingBudgetMs);
+        assert.equal(parent.signal, signal);
+        assert.equal(stopped, false);
+        assert.equal(observeNetworks, platform === "linux");
+        checks++;
+        return {
+          container: changed && checks > 1 ? "other" : "server",
+          address: "127.0.0.1",
+          networks: [
+            checks === replacedEndpointAt ? "replacement" : "original",
+          ],
+        };
+      },
+      serverNetworkReadiness: (_container, _networks, parent) => {
+        assert.equal(platform, "linux");
+        assert.equal(parent.deadline, pendingBudgetMs);
+        assert.equal(parent.signal, signal);
+        events.push("network");
+        const state =
+          networkStates[Math.min(observations++, networkStates.length - 1)];
+        if (state instanceof Error) throw state;
+        return { peers: "pair", ...state };
+      },
+      boundedSql: () => {
+        events.push("sql");
+        return "t";
+      },
+      delay: async (ms) => {
+        events.push(ms);
+        elapsed += ms;
+        signal.aborted ||= cancelOnDelay || elapsed >= budget.deadline;
+      },
+      trustedHealth: (url, ca, inheritedSignal) => {
+        events.push("https");
+        assert.equal(url, "https://localhost/health/ready");
+        assert.equal(ca, "ca");
+        assert.equal(inheritedSignal, signal);
+        const response = responses[Math.min(calls++, responses.length - 1)];
+        if (cancel) signal.aborted = true;
+        if (response instanceof Error) throw response;
+        status = response.status ?? 200;
+        return { ...ready, ...response };
+      },
+      execute: () => {
+        events.push("logs");
+        return {
+          outcome: "passed",
+          stdout: JSON.stringify({
+            fields: { message: "http response", status },
+            span: { request_id: requestId },
+          }),
+          stderr: "",
+        };
+      },
+    },
+  );
+  return {
+    run: () => wait("clone", "image", budget, owner),
+    calls: () => calls,
+    events,
+    diagnostic,
+  };
+}
+
+test("Runner evidence D3: HTTP 200 and matching backend evidence still require ready JSON", async () => {
+  assert.equal(await (await readinessProbe([{}])).run(), "server");
+  await assert.rejects(
+    (await readinessProbe([{ body: '{"status":"starting"}' }])).run(),
+    /ready|readiness/i,
+  );
+});
+
+test("Runner evidence R2: transient refusal before response can recover", async () => {
+  const p = await readinessProbe([
+    Object.assign(new Error("refused"), { code: "ECONNREFUSED" }),
+    {},
+  ]);
+  assert.equal(await p.run(), "server");
+  assert.equal(p.calls(), 2);
+});
+
+test("Runner evidence R2: identity, cancellation and attempt cap are hard limits", async () => {
+  const unavailable = { status: 503, body: '{"code":"database_unavailable"}' };
+  for (const [response, options, count] of [
+    [{}, { changed: true }, 1],
+    [unavailable, { cancel: true }, 1],
+    [unavailable, {}, 60],
+  ]) {
+    const p = await readinessProbe([response], options);
+    await assert.rejects(p.run(), /changed|not ready/i);
+    assert.equal(p.calls(), count);
+  }
+});
+
+test("ARCH 14: Linux pending shares the existing readiness loop on open and same-ID restart", async () => {
+  const p = await readinessProbe([{}], {
+    platform: "linux",
+    networkStates: [
+      { ready: false },
+      { ready: true },
+      { ready: true },
+      { ready: false, peers: "restarted" },
+      { ready: true, peers: "restarted" },
+      { ready: true, peers: "restarted" },
+    ],
+  });
+  const expected = [
+    "ca",
+    "network",
+    500,
+    "ca",
+    "network",
+    "https",
+    "logs",
+    "sql",
+    "ca",
+    "network",
+  ];
+  assert.equal(await p.run(), "server");
+  assert.deepEqual(p.events, expected);
+  assert.equal(await p.run(), "server");
+  assert.deepEqual(p.events, [...expected, ...expected]);
+  assert.equal(p.diagnostic.readinessRetries, undefined);
+  assert.equal(p.diagnostic.readiness.length, 2);
+
+  const windows = await readinessProbe([{}]);
+  assert.equal(await windows.run(), "server");
+  assert.deepEqual(windows.events, ["ca", "https", "logs", "sql"]);
+});
+
+test("ARCH 14: invalid or changed Linux readiness and pending exhaustion deny admission", async () => {
+  const pending = { ready: false },
+    ready = { ready: true };
+  for (const [options, error, healthCalls, samples] of [
+    [
+      { networkStates: [new Error("peer read failed")] },
+      /peer read failed/,
+      0,
+      1,
+    ],
+    [
+      { networkStates: [pending, ready], replacedEndpointAt: 2 },
+      /binding changed/,
+      0,
+      1,
+    ],
+    [
+      { networkStates: [ready, ready], replacedEndpointAt: 2 },
+      /binding changed/,
+      1,
+      1,
+    ],
+    [{ networkStates: [ready, pending] }, /lost readiness/, 1, 2],
+    [
+      { networkStates: [ready, { ready: true, peers: "other" }] },
+      /peers changed/,
+      1,
+      2,
+    ],
+    [
+      { networkStates: [pending], cancelOnDelay: true },
+      /did not become ready/,
+      0,
+      1,
+    ],
+    [
+      { networkStates: [pending], pendingBudgetMs: 750 },
+      /did not become ready/,
+      0,
+      2,
+    ],
+    [{ networkStates: [pending] }, /did not become ready/, 0, 60],
+  ]) {
+    const p = await readinessProbe([{}], { platform: "linux", ...options });
+    await assert.rejects(p.run(), error);
+    assert.equal(p.calls(), healthCalls);
+    assert.equal(
+      p.events.filter((event) => event === "network").length,
+      samples,
+    );
+    assert.equal(p.diagnostic.readinessRetries, undefined);
+    assert.equal(p.diagnostic.readiness, undefined);
+    if (!healthCalls) assert.ok(!p.events.includes("sql"));
+  }
+});
+
+test("Runner evidence R3: optional account setup shares the deadline and retains independent cleanup", async () => {
+  const source = await readFile(join(root, "frontend/e2e/scenario.ts"), "utf8");
+  const phases = source.slice(
+    source.indexOf("async function fixturePhase"),
+    source.indexOf("export const test"),
+  );
+  const fixtures = source.slice(
+    source.indexOf("  scenarioOwner: ["),
+    source.lastIndexOf("});"),
+  );
+  const { outputText } = ts.transpileModule(`${phases}\n({${fixtures}})`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  });
+  for (const accounts of [false, true]) {
+    let now = 0;
+    const events = [],
+      cleanup = [];
+    const containers = { server: sha, web: "b".repeat(64), db: "c".repeat(64) };
+    const { scenarioOwner, scenario } = runInNewContext(outputText, {
+      activeHandle: undefined,
+      randomUUID: () => "generation",
+      performance: { now: () => now },
+      process: { env: { HOLOTES_E2E_CONTROL: "synthetic" } },
+      console: { info: (_, json) => events.push(JSON.parse(json)) },
+      control: (op, generation, deadline) => {
+        if (op === "begin") return { epoch: 1 };
+        if (op === "close") return cleanup.push(deadline - now);
+        assert.equal(op, "open");
+        now = 56000;
+        return {
+          containers,
+          handle: {
+            ...containers,
+            generation,
+            epoch: 2,
+            role: "holotes_e2e_observer",
+            database: "holotes_e2e_abcdef123456",
+            image: digest,
+          },
+        };
+      },
+    });
+    const browser = {
+      contexts: () => [],
+      newContext: () => ({
+        newPage: () => ({
+          goto: () => {
+            now += 4000;
+            throw new Error("navigation timeout");
+          },
+        }),
+        close: () => cleanup.push("context"),
+      }),
+    };
+    const info = {
+      config: { workers: 1 },
+      tags: accounts ? ["@case-identity-two-devices"] : [],
+    };
+    let used = false;
+    const run = scenarioOwner[0](
+      { browser },
+      (owner) =>
+        scenario[0](
+          { browser, scenarioOwner: owner },
+          () => {
+            used = true;
+          },
+          info,
+        ),
+      info,
+    );
+    if (accounts) await assert.rejects(run, /navigation timeout/);
+    else await run;
+    assert.equal(used, !accounts);
+    assert.deepEqual(cleanup, accounts ? ["context", 55000] : [55000]);
+    if (accounts)
+      assert.ok(
+        events.some(
+          (e) =>
+            e.phase !== "open" && e.state === "failed" && e.remainingMs === 0,
+        ),
+        "missing exhausted account preparation phase",
+      );
+  }
 });

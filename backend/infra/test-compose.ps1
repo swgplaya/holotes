@@ -64,7 +64,7 @@ function Set-CiPhase([string]$Phase) {
     } else { $script:ciPhase = 'unknown' }
 }
 function Get-CiPhase([string]$Name) {
-    if ($Name -match '^Cargo test (postgres_foundation|tz_fresh|tz_miss|tz_success|tz_refresh|tz_empty_upgrade)$') { return 'foundation' }
+    if ($Name -match '^Cargo test (postgres_foundation|paired_session_isolation|tz_fresh|tz_miss|tz_success|tz_refresh|tz_empty_upgrade)$') { return 'foundation' }
     if ($Name -match '^HTTPS probe ') { return 'health' }
     if ($Name -match '^artifact ') { return 'artifact' }
     if ($Name -match '^docker ') { if ($script:ciPhase -in @('engine','artifact','db-start','migration','ledger','isolation','foundation','health','roles','persistence','sigterm','tls-positive','tls-negative')) { return $script:ciPhase }; return 'engine' }
@@ -80,7 +80,7 @@ function New-CiPrimary([string]$Kind, [string]$Name, $Result, [string]$TestName)
     $phaseForFailure = $script:ciPhase
     $exitCode = if ($Result -and $Result.code -is [ValueType] -and $Result.code -isnot [bool] -and $Result.code -isnot [double] -and $Result.code -isnot [decimal] -and $Result.code -ge 0 -and $Result.code -le 255) { [int]$Result.code } else { $null }
     $location = $null
-    if ($Result -and $TestName -in @('postgres_foundation','tz_fresh','tz_miss','tz_success','tz_refresh','tz_empty_upgrade')) {
+    if ($Result -and $TestName -in @('postgres_foundation','paired_session_isolation','tz_fresh','tz_miss','tz_success','tz_refresh','tz_empty_upgrade')) {
         $text = ([string]$Result.stdout) + "`n" + ([string]$Result.stderr)
         $match = [regex]::Match($text, '(?m)^(?:thread ''[^'']+''(?: \(\d+\))? panicked at |[ \t]*at )(?:(?:[^ \r\n]*[\\/])?(?:backend[\\/])?crates[\\/]server[\\/]tests[\\/]postgres\.rs):(\d+):(\d+):?\s*$')
         [int]$line = 0
@@ -93,7 +93,7 @@ function New-CiPrimary([string]$Kind, [string]$Name, $Result, [string]$TestName)
         source=$(if ($location) {$location.source} else {$null}); operation=$(if ($Kind -eq 'cargo') { if ($TestName) {'cargo-test'} else {'cargo'} } elseif ($script:ciPhase -eq 'health') {'https-probe'} elseif ($Name -match '^compose (up|start|stop|restart|down|ps|logs|exec|run|build|config)$') { 'compose-' + $Matches[1] } elseif ($Name -match '^docker (info|context|inspect|image|build|run|exec|logs|ps|network|volume|rm|stop|start|wait|kill|update)$') { 'docker-' + $Matches[1] } else {$null}); service=$(if ($script:ciPhase -eq 'db-start') {'db'} elseif ($script:ciPhase -eq 'health') {'server'} else {$null}); exit=$exitCode
         code=$(if ($Result -and $Result.outcome -eq 'timeout') {'timeout'} elseif ($Result -and $Result.outcome -eq 'output-limit') {'output-limit'} elseif ($Result -and $Result.outcome -eq 'spawn-error') {'spawn-error'} else {$null})
         sqlState=$null; health=$script:ciHealth; oomKilled=$null; expectedStatus=$script:ciExpectedStatus; actualStatus=$script:ciActualStatus
-        test=$(if ($TestName -in @('postgres_foundation','tz_fresh','tz_miss','tz_success','tz_refresh','tz_empty_upgrade')) {$TestName} else {$null})
+        test=$(if ($TestName -in @('postgres_foundation','paired_session_isolation','tz_fresh','tz_miss','tz_success','tz_refresh','tz_empty_upgrade')) {$TestName} else {$null})
     }
     $script:ciFailurePhase = $phaseForFailure
     $script:ciPrimaryProcess = $Result
@@ -239,7 +239,7 @@ function Engine([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0), 
         }
         if ($script:ciPrimary -eq $null) {
             $kind = if ($Phase -match '^Cargo test ') {'cargo'} elseif ($Phase -match '^compose ') {'compose'} elseif ($Phase -match 'HTTPS probe|TLS') {'tls'} elseif ($Phase -match 'health|ready') {'readiness'} else {'process'}
-            $testName = if ($Phase -match '^Cargo test (postgres_foundation|tz_fresh|tz_miss|tz_success|tz_refresh|tz_empty_upgrade)$') {$Matches[1]} else {$null}
+            $testName = if ($Phase -match '^Cargo test (postgres_foundation|paired_session_isolation|tz_fresh|tz_miss|tz_success|tz_refresh|tz_empty_upgrade)$') {$Matches[1]} else {$null}
             New-CiPrimary $kind $Phase $result $testName
         }
         throw "$Phase failed ($($result.outcome), exit $($result.code))"
@@ -473,7 +473,7 @@ function Test-RustPostgres([string]$DbContainer) {
     Admin-Sql 'REVOKE ALL ON DATABASE holotes_foundation_test FROM PUBLIC; ALTER DATABASE holotes_foundation_test ALLOW_CONNECTIONS true'
     Db-Sql 'holotes_foundation_test' 'REVOKE ALL ON SCHEMA public FROM PUBLIC; CREATE SCHEMA holotes AUTHORIZATION holotes_migrator; GRANT USAGE ON SCHEMA holotes TO holotes_runtime'
     Admin-Sql 'GRANT CONNECT ON DATABASE holotes_foundation_test TO holotes_migrator, holotes_runtime'
-    $tests = @('postgres_foundation')
+    $tests = @('postgres_foundation','paired_session_isolation')
     if ($TimeZoneCase -eq 'Fresh') { $tests = @('tz_fresh','tz_miss','tz_success','tz_refresh') }
     if ($TimeZoneCase -eq 'Upgrade') { $tests = @('tz_empty_upgrade') }
     foreach ($test in $tests) {
@@ -482,9 +482,36 @@ function Test-RustPostgres([string]$DbContainer) {
             Start-Database
             Assert ($script:db -ceq $DbContainer) 'Database container changed during restart'
         }
-        $output = Invoke-Probe @('--pull','never','--network',"container:$DbContainer",
-            '-e','HOLOTES_TEST_DB_PORT=5432','-e','HOLOTES_DB_RUNTIME_PASSWORD','-e','HOLOTES_DB_MIGRATOR_PASSWORD',
-            $VerifyImage,'cargo','test','--offline','--locked','-p','holotes-server','--test','postgres',$test,'--','--exact','--ignored','--nocapture') -Ms 1200000 -FailureName $test
+        $paired = $test -eq 'paired_session_isolation'
+        $dbPort = if ($paired) { 5433 } else { 5432 }
+        # Two fresh clusters on loopback inside the disposable DB container.
+        # Neither the installed application nor the foundation test DB is reused.
+        if ($paired) {
+            Assert-PinnedEngine
+            $startPair = @'
+for port in 5433 5434; do
+    data="/tmp/paired-$port"
+    mkdir -m 700 "$data"
+    initdb -D "$data" -U holotes_bootstrap --auth-local=trust --auth-host=scram-sha-256
+    pg_ctl -D "$data" -l "$data/server.log" -o "-h 127.0.0.1 -k $data -p $port" -w start
+    export PGHOST="$data" PGPORT="$port" PGUSER=holotes_bootstrap
+    createdb holotes_foundation_test
+    psql -X -v ON_ERROR_STOP=1 -d holotes_foundation_test -f /opt/holotes/bootstrap.sql
+done
+'@
+            Engine @('exec','--user','postgres',$DbContainer,'sh','-ec',$startPair.Replace("`r","")) -Ms 90000 | Out-Null
+        }
+        try {
+            $output = Invoke-Probe @('--pull','never','--network',"container:$DbContainer",
+                '-e',"HOLOTES_TEST_DB_PORT=$dbPort",'-e','HOLOTES_TEST_PEER_PORT=5434','-e','HOLOTES_DB_RUNTIME_PASSWORD','-e','HOLOTES_DB_MIGRATOR_PASSWORD',
+                $VerifyImage,'cargo','test','--offline','--locked','-p','holotes-server','--test','postgres',$test,'--','--exact','--ignored','--nocapture') -Ms 1200000 -FailureName $test
+        } finally {
+            if ($paired) {
+                foreach ($portNumber in 5433,5434) {
+                    Engine @('exec','--user','postgres',$DbContainer,'pg_ctl','-D',"/tmp/paired-$portNumber",'-w','stop') -Ms 35000 | Out-Null
+                }
+            }
+        }
         if ($output -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed;') {
             if ($script:ciPrimary -eq $null) {
                 New-CiPrimary 'cargo' "Cargo test $test" $script:lastResult $test

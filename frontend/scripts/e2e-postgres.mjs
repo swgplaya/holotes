@@ -5,14 +5,21 @@ import { pathToFileURL } from "node:url";
 import { get } from "node:https";
 import { readFile } from "node:fs/promises";
 
-export function trustedHealth(url, ca, signal) {
+export function trustedHealth(
+  url,
+  ca,
+  signal,
+  { checkServerIdentity, timeout = 1500 } = {},
+) {
   return new Promise((resolve, reject) => {
+    let received = false;
     const request = get(
       url,
       {
         ca,
         signal,
         agent: false,
+        ...(checkServerIdentity ? { checkServerIdentity } : {}),
         lookup: (_name, options, callback) => {
           if (options.all)
             callback(null, [{ address: "127.0.0.1", family: 4 }]);
@@ -20,9 +27,12 @@ export function trustedHealth(url, ca, signal) {
         },
       },
       (response) => {
+        received = true;
         let body = "";
         response.setEncoding("utf8");
-        response.on("error", reject);
+        response.on("error", (error) =>
+          reject(new Error("Incomplete health response", { cause: error })),
+        );
         response.on("data", (chunk) => {
           body += chunk;
           if (body.length > 4096)
@@ -37,10 +47,20 @@ export function trustedHealth(url, ca, signal) {
         );
       },
     );
-    request.setTimeout(1500, () =>
-      request.destroy(new Error("HTTPS readiness timeout")),
+    request.setTimeout(timeout, () =>
+      request.destroy(
+        Object.assign(new Error("HTTPS readiness timeout"), {
+          code: "ETIMEDOUT",
+        }),
+      ),
     );
-    request.on("error", reject);
+    request.on("error", (error) =>
+      reject(
+        received
+          ? new Error("Incomplete health response", { cause: error })
+          : error,
+      ),
+    );
   });
 }
 

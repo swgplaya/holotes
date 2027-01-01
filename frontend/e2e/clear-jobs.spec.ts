@@ -2,152 +2,26 @@
 // SPDX-FileCopyrightText: 2026 swgplaya
 
 import { randomUUID } from "node:crypto";
-import { type Page } from "@playwright/test";
+import { type APIResponse, type Page, type Route } from "@playwright/test";
 import { expect, test } from "./scenario";
+import {
+  deferred,
+  signIn,
+  clearPath,
+  clearWindow,
+  acceptedClear,
+  imports,
+  confirm,
+  profile,
+  intent,
+} from "./job-stories";
 
 const password = process.env.HOLOTES_E2E_PASSWORD;
 if (!password) throw new Error("Missing ephemeral fixture password");
-const clearPath = "**/api/v1/transactions/all";
 const statusPath = "**/api/v1/transactions/clear-jobs/*";
-
-function clearWindow() {
-  const deadline = performance.now() + test.info().timeout;
-  return () => {
-    const ms = Math.floor(deadline - performance.now());
-    if (ms <= 0) throw new Error("Clear observation window elapsed");
-    return Math.min(60_000, ms);
-  };
+function login(page: Page, user?: string) {
+  return signIn(page, password!, user);
 }
-
-async function acceptedClear(
-  page: Page,
-  remaining: () => number,
-  submit: () => Promise<void>,
-) {
-  const [response] = await Promise.all([
-    page.waitForResponse(
-      (r) =>
-        new URL(r.url()).pathname === "/api/v1/transactions/all" &&
-        r.request().method() === "DELETE",
-      { timeout: remaining() },
-    ),
-    submit(),
-  ]);
-  expect(response.status()).toBe(202);
-  return ((await response.json()) as { id: string }).id;
-}
-
-function deferred() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((done) => {
-    resolve = done;
-  });
-  return { promise, resolve };
-}
-async function login(page: Page, user = "e2e-admin") {
-  await page.goto("/");
-  await page.getByLabel("Логин", { exact: true }).fill(user);
-  await page.getByLabel("Пароль", { exact: true }).fill(password!);
-  const response = page.waitForResponse(
-    (item) =>
-      new URL(item.url()).pathname === "/api/v1/auth/login" &&
-      item.request().method() === "POST",
-  );
-  await page.getByRole("button", { name: "Войти", exact: true }).click();
-  expect((await response).status()).toBe(200);
-  await expect(page.getByRole("navigation")).toBeVisible();
-}
-async function imports(page: Page, state: "new" | "retry" = "new") {
-  await page
-    .getByRole("navigation")
-    .getByRole("link", { name: "Импорт" })
-    .click();
-  await expect(
-    page.getByRole("button", {
-      name:
-        state === "new"
-          ? "Очистить банковские данные"
-          : "Повторить отправку подтверждённой очистки",
-    }),
-  ).toBeVisible();
-}
-async function confirm(page: Page) {
-  await page
-    .getByRole("button", { name: "Очистить банковские данные" })
-    .click();
-  await page
-    .getByRole("dialog")
-    .getByRole("button", { name: "Подтвердить удаление" })
-    .click();
-}
-async function profile(page: Page) {
-  const response = await page.request.get("/api/v1/profile");
-  expect(response.status()).toBe(200);
-  return (await response.json()) as { id: string; current_session_id: string };
-}
-async function intent(page: Page, user: string) {
-  return await page.evaluate(
-    (id) =>
-      JSON.parse(
-        localStorage.getItem(`holotes-clear-bank-job:${id}`) ?? "null",
-      ) as { key: string; revision: string; id?: string } | null,
-    user,
-  );
-}
-
-test("lost 202 is retried with the original key and revision and real worker completes @case-clear-retry-accepted @phase-functional", async ({
-  page,
-}) => {
-  const remaining = clearWindow();
-  await login(page);
-  await imports(page);
-  const user = await profile(page);
-  const attempts: { key: string; revision: string; id: string }[] = [];
-  await page.route(clearPath, async (route) => {
-    const request = route.request();
-    const response = await route.fetch();
-    expect(response.status()).toBe(202);
-    const id = ((await response.json()) as { id: string }).id;
-    attempts.push({
-      key: request.headers()["idempotency-key"]!,
-      revision: (request.postDataJSON() as { import_revision: string })
-        .import_revision,
-      id,
-    });
-    if (attempts.length === 1) await route.abort("failed");
-    else await route.fulfill({ response });
-  });
-  await confirm(page);
-  await expect(page.getByRole("alert")).toContainText(
-    "Результат отправки неизвестен",
-  );
-  const stored = await intent(page, user.id);
-  expect(stored?.key).toBe(attempts[0]?.key);
-  expect(stored?.revision).toBe(attempts[0]?.revision);
-  await page.getByRole("button", { name: "Выйти", exact: true }).click();
-  await page.getByLabel("Логин", { exact: true }).fill("e2e-admin");
-  await page.getByLabel("Пароль", { exact: true }).fill(password!);
-  await page.getByRole("button", { name: "Войти", exact: true }).click();
-  await expect(page.getByRole("navigation")).toBeVisible();
-  expect((await profile(page)).current_session_id).not.toBe(
-    user.current_session_id,
-  );
-  await imports(page, "retry");
-  const acceptedId = await acceptedClear(page, remaining, () =>
-    page
-      .getByRole("button", {
-        name: "Повторить отправку подтверждённой очистки",
-      })
-      .click(),
-  );
-  await expect.poll(() => attempts.length).toBe(2);
-  expect(acceptedId).toBe(attempts[0]?.id);
-  expect(attempts[1]).toEqual(attempts[0]);
-  await expect(page.getByText("Очистка завершена.")).toBeVisible({
-    timeout: remaining(),
-  });
-  expect((await intent(page, user.id))?.id).toBe(attempts[0]?.id);
-});
 
 test("retry rechecks the displayed command under the cross-tab lock @case-clear-cross-tab-retry @phase-functional", async ({
   page,
@@ -391,6 +265,7 @@ for (const phase of ["scope", "csrf", "poll"] as const) {
     page,
     context,
   }) => {
+    const remaining = clearWindow();
     const release = deferred();
     let failed = false;
     try {
@@ -410,7 +285,7 @@ for (const phase of ["scope", "csrf", "poll"] as const) {
       expect(created.status()).toBe(201);
       await imports(page);
       const entered = deferred();
-      let captured = false;
+      let captured: { route: Route; response?: APIResponse } | undefined;
       const pattern =
         phase === "scope"
           ? "**/api/v1/transactions/clear-scope"
@@ -422,22 +297,40 @@ for (const phase of ["scope", "csrf", "poll"] as const) {
           await route.continue();
           return;
         }
-        captured = true;
-        const response = await route.fetch();
+        captured = { route };
         entered.resolve();
         await release.promise;
+        const { response } = captured;
+        if (!response) {
+          await route.abort();
+          return;
+        }
         try {
           await route.fulfill({ response });
         } catch {
           /* Session change aborts outstanding work. */
         }
       });
-      if (phase === "scope")
+      let acceptedId: string | undefined;
+      if (phase === "poll") {
+        acceptedId = await acceptedClear(page, remaining, () => confirm(page));
+        expect(acceptedId).toBeTruthy();
+      } else if (phase === "scope")
         await page
           .getByRole("button", { name: "Очистить банковские данные" })
           .click();
       else await confirm(page);
       await entered.promise;
+      if (!captured) throw new Error("Missing intercepted clear request");
+      if (phase === "poll") {
+        const request = captured.route.request();
+        expect(request.method()).toBe("GET");
+        expect(new URL(request.url()).pathname).toBe(
+          `/api/v1/transactions/clear-jobs/${acceptedId}`,
+        );
+      }
+      // Fetch in the test so a transport error fails the waiting step directly.
+      captured.response = await captured.route.fetch();
       const second = await context.newPage();
       await second.goto("/import");
       await second.getByRole("button", { name: "Выйти", exact: true }).click();

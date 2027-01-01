@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 import { readFile } from "node:fs/promises";
+import { jobStories } from "./e2e-plan.mjs";
 
 // Descriptive only. No value from this inventory is passed to the product.
 /** @type {Record<string,{owner:string,source:string,parent:string|null,expiry:string,
@@ -71,10 +72,16 @@ add("PowerShell", "backend/infra/test-compose.ps1", null, "fail command", [
 add("PowerShell", "backend/infra/test-compose.ps1", "dbProcess", "fail wait", [
   ["dbWait", 90000, "DB wait"],
 ]);
+add(
+  "runner",
+  "frontend/scripts/e2e-infrastructure.mjs",
+  "phase",
+  "fail check",
+  [["isolation", 120000, "C2 clone/bootstrap/close"]],
+);
 add("Playwright", "frontend/playwright.config.ts", "phase", "fail test", [
   ["test", 30000, "default body"],
   ["visual", 75000, "identity visual"],
-  ["isolation", 120000, "C2 clone/bootstrap/close"],
   ["functional", 180000, "statement/worker"],
   ["benchmark", 480000, "benchmark body"],
   ["hook", null, "hook", "test slot"],
@@ -284,7 +291,24 @@ function group(phase, kind, ids, body = "test") {
 }
 group("setup", "prerequisite", "setup");
 group("auth-prep", "prerequisite", "auth-prep");
+group(
+  "functional",
+  "temporal",
+  "identity-password-list identity-password-stale identity-password-current",
+);
+group(
+  "functional",
+  "temporal",
+  "identity-rotate-focus-late identity-rotate-focus-denied identity-rotate-focus-new identity-rotate-focus-error " +
+    "identity-rotate-storage-late identity-rotate-storage-denied identity-rotate-storage-new identity-rotate-storage-error",
+);
 group("functional", "baseline", "identity-visual", "visual");
+group(
+  "functional",
+  "temporal",
+  "identity-recheck-focus-login identity-recheck-focus-replacement " +
+    "identity-recheck-storage-login identity-recheck-storage-replacement",
+);
 group(
   "functional",
   "baseline",
@@ -296,16 +320,17 @@ group(
   "c2-clone-isolation c2-bootstrap-errors c2-close",
   "isolation",
 );
+group("functional", "mixed", jobStories.join(" "));
 group("functional", "mixed", "banking-statement", "functional");
 group(
   "functional",
   "mixed",
-  "identity-two-devices jobs-terminal jobs-retry-accepted jobs-two-tabs jobs-session-reuse jobs-poll-forbidden jobs-poll-invalid jobs-restore-outside-rules clear-retry-accepted clear-cross-tab-retry clear-conflict clear-storage-navigation",
+  "identity-two-devices jobs-terminal jobs-retry-accepted jobs-session-reuse jobs-poll-forbidden jobs-poll-invalid jobs-restore-outside-rules clear-cross-tab-retry clear-conflict clear-storage-navigation",
 );
 group(
   "functional",
   "temporal",
-  "identity-presubmit-focus identity-focus-success identity-focus-failure identity-profile-focus identity-replaced-session identity-mobile rules-late-accepted jobs-post-408 jobs-post-409 jobs-post-429 jobs-post-503 jobs-poll-404 jobs-poll-429 jobs-poll-503 jobs-poll-deadline jobs-poll-timeout jobs-late-401 jobs-late-202 jobs-stale-profile jobs-navigation-cancel clear-late-accepted clear-session-switch-scope clear-session-switch-csrf clear-session-switch-poll c2-readiness c2-readiness-negative",
+  "identity-presubmit-focus identity-focus-success identity-focus-failure identity-profile-focus identity-replaced-session identity-logout-csrf identity-logout-204 identity-revoke-focus identity-revoke-stale identity-revoke-current identity-mobile rules-late-accepted jobs-post-408 jobs-post-409 jobs-post-429 jobs-post-503 jobs-poll-404 jobs-poll-429 jobs-poll-503 jobs-poll-deadline jobs-poll-timeout jobs-late-401 jobs-late-202 jobs-stale-profile jobs-navigation-cancel clear-late-accepted clear-session-switch-scope clear-session-switch-csrf clear-session-switch-poll c2-readiness c2-readiness-negative",
 );
 group(
   "functional",
@@ -422,7 +447,7 @@ export async function verifyBudgets() {
     ["clearPoll", "Math.min("],
     ["read", "const observerTimeout = "],
     ["sample", "const sampleIntervalMs = ", 1, fixture],
-    ["open", "performance.now() + "],
+    ["open", "const deadline = start + "],
     ["stop", "stop ? "],
     ["barrier", "MAX_WAIT: Duration = Duration::from_secs(", 1000],
     ["healthInterval", "interval: ", 1000],
@@ -465,7 +490,6 @@ export async function verifyBudgets() {
     ["idle", config],
     ["functional", spec],
     ["visual", "frontend/e2e/identity.spec.ts"],
-    ["isolation", "frontend/e2e/c2-isolation.spec.ts"],
   ]) {
     const code = (await source(path)).replace(/(?<=\d)_(?=\d)/g, "");
     const token =

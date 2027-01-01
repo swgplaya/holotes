@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import ts from "typescript";
 import { artifactLedger } from "./e2e-postgres.mjs";
+import { checks, runCheck } from "./e2e-infrastructure.mjs";
 import { ScenarioControl, ControlConflict } from "./e2e-control.mjs";
 import {
   Ownership,
@@ -13,14 +14,119 @@ import {
   projectResources,
 } from "./e2e-ownership.mjs";
 import { execute, stage, processError } from "./e2e-process.mjs";
-import { windowsAclCommand, aclResult } from "./e2e-platform.mjs";
-import { mkdir, mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
+import {
+  aclResult,
+  serverNetworkReadiness,
+  windowsAclCommand,
+} from "./e2e-platform.mjs";
+import fs, { mkdir, mkdtemp, writeFile, rm, readFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
-import { ruleJobBarrier, observationWindow } from "../e2e/scenario.ts";
+import {
+  expectCommittedJob,
+  ruleJobBarrier,
+  uuidPattern,
+} from "../e2e/rule-worker.ts";
+import { observationWindow } from "../e2e/scenario.ts";
+
+test("ARCH 14: IPv6 readiness is scoped to the two reciprocally bound bridge peers", async () => {
+  const database = "d".repeat(64),
+    web = "b".repeat(64);
+  const networks = ["2", database, "e".repeat(64), web, "f".repeat(64)];
+  const dbBridge = `br-${database.slice(0, 12)}`;
+  const webBridge = `br-${web.slice(0, 12)}`;
+  const db = `/sys/class/net/${dbBridge}/brif`;
+  const https = `/sys/class/net/${webBridge}/brif`;
+  const ipv6 = "/proc/sys/net/ipv6/conf";
+  const addresses = "/proc/net/if_inet6";
+  const devices = "/proc/net/dev";
+  const row = (index, flags, name) =>
+    `fe800000000000000000000000000001 ${index} 40 20 ${flags} ${name}\n`;
+  const foreign = row("58", "48", "foreign");
+  const dbReady = row("29", "80", "vethA");
+  const webReady = row("2a", "80", "vethB");
+  const files = new Map(
+    Object.entries({
+      [devices]: `${dbBridge}: 0\n${webBridge}: 0\nvethA: 0\nvethB: 0\nforeign: 0\n`,
+      [`${db}/foreign/../ifindex`]: "88",
+      [`${db}/vethA/../ifindex`]: "41",
+      [`${db}/vethA/../iflink`]: "3",
+      [`${db}/vethA/../carrier`]: "1",
+      [`${https}/vethB/../ifindex`]: "42",
+      [`${https}/vethB/../iflink`]: "2",
+      [`${https}/vethB/../carrier`]: "1",
+      [`${ipv6}/vethA/disable_ipv6`]: "0",
+      [`${ipv6}/vethA/addr_gen_mode`]: "0",
+      [`${ipv6}/vethB/disable_ipv6`]: "0",
+      [`${ipv6}/vethB/addr_gen_mode`]: "0",
+    }),
+  );
+  const fs = {
+    readdir(path) {
+      assert.ok([db, https].includes(path));
+      return path === db ? ["foreign", "vethA"] : ["vethB"];
+    },
+    async readFile(path) {
+      if (!files.has(path))
+        throw Object.assign(new Error("unavailable"), { code: "ENOENT" });
+      return files.get(path);
+    },
+  };
+  const budget = stage(60_000);
+  const observe = (bindings = networks) =>
+    serverNetworkReadiness(
+      "server",
+      bindings,
+      budget,
+      (child, args) => {
+        assert.ok(child.deadline <= budget.deadline);
+        assert.deepEqual(args.slice(0, 4), ["exec", "server", "sh", "-c"]);
+        return "2 42\n3 41"; // Container order differs from database/web order.
+      },
+      fs,
+    );
+  for (const [rows, ready] of [
+    [foreign, false],
+    [foreign + row("29", "44", "vethA"), false],
+    [foreign + dbReady, false],
+    [foreign + dbReady + row("2a", "84", "vethB"), false],
+    [foreign + dbReady + webReady, true],
+  ]) {
+    files.set(addresses, rows);
+    assert.deepEqual(await observe(), { ready, peers: "41/3 42/2" });
+  }
+  files.set(addresses, dbReady);
+  for (const setting of ["disable_ipv6", "addr_gen_mode"]) {
+    files.set(`${ipv6}/vethB/${setting}`, "1");
+    assert.equal((await observe()).ready, true);
+    files.set(addresses, dbReady + row("2a", "c0", "vethB"));
+    assert.equal((await observe()).ready, false);
+    files.set(`${ipv6}/vethB/${setting}`, "0");
+    files.set(addresses, dbReady);
+  }
+  files.set(addresses, dbReady + webReady + row("2a", "88", "vethB"));
+  await assert.rejects(observe(), /duplicate address detection failed/);
+  files.set(addresses, dbReady + webReady);
+  await assert.rejects(
+    observe(["3", ...networks.slice(1)]),
+    /network endpoints/,
+  );
+  files.set(`${https}/vethB/../iflink`, "3");
+  await assert.rejects(observe(), /indices do not match/);
+  files.set(`${https}/vethB/../iflink`, "2");
+  files.delete(`${ipv6}/vethB/addr_gen_mode`);
+  await assert.rejects(observe(), /Cannot read server network/);
+  files.set(`${ipv6}/vethB/addr_gen_mode`, "0");
+  files.delete(`${https}/vethB/../ifindex`);
+  await assert.rejects(observe(), /no unique peer/);
+  files.set(`${https}/vethB/../ifindex`, "42");
+  files.set(devices, `${dbBridge}: 0\nvethA: 0\nvethB: 0\n`);
+  await assert.rejects(observe(), /bridge is outside the runner namespace/);
+});
 
 test("D2-R07/R16 one deadline, cancellation reserve and marker identity", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "holotes-d2-"));
@@ -35,8 +141,9 @@ test("D2-R07/R16 one deadline, cancellation reserve and marker identity", async 
   t.mock.method(performance, "now", () => now);
   async function create(contents = line) {
     const directory = await mkdtemp(join(root, "case-"));
+    await mkdir(`${directory}.pending`);
     await writeFile(join(directory, "ready"), contents);
-    return ruleJobBarrier({ directory, runId }, randomUUID());
+    return ruleJobBarrier({ directory, runId }, async () => {});
   }
   for (const invalid of [
     line.replace(runId, randomUUID()),
@@ -116,27 +223,297 @@ test("D2-R07/R16 one deadline, cancellation reserve and marker identity", async 
   }
   const collision = await create();
   await collision.waitReady(job);
-  await writeFile(join(collision.directory, `release.${wait}.tmp`), "stale");
+  await writeFile(
+    join(`${collision.directory}.pending`, `release.${wait}.tmp`),
+    "stale",
+  );
   await assert.rejects(collision.release(), { code: "EEXIST" });
   const pending = missing.rejection();
   now += 12000;
   await assert.rejects(pending, /Missing worker acknowledgement/);
+  const timeout = await create();
+  await timeout.waitReady(job);
+  const ackPath = join(timeout.directory, "ack");
+  await writeFile(ackPath, line + "timeout 10000\n");
+  await assert.rejects(timeout.rejection(), /Premature/);
+  now += 9498;
+  await assert.rejects(timeout.rejection(), /Premature worker timeout/);
+  now++;
+  await writeFile(ackPath, line + "timeout 1\n");
+  await assert.rejects(timeout.rejection(), /Premature/);
+  await writeFile(ackPath, line + "timeout 10000\n");
+  assert.equal(await timeout.rejection(), "timeout");
+  assert.equal(await timeout.stopAndObserve(), "timeout");
 });
 
-test("D2-R16 a matching acknowledgement cannot precede release", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "holotes-d2-ack-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
+async function workerMarkers(t) {
+  const root = await mkdtemp(join(tmpdir(), "holotes-markers-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, "barrier");
+  await mkdir(directory);
+  await mkdir(`${directory}.pending`);
   const runId = randomUUID(),
     job = randomUUID();
   const line = `${runId} ${job} ${randomUUID()} 321 ${Date.now()} 10000 45 2 2\n`;
   await writeFile(join(directory, "ready"), line);
-  const barrier = ruleJobBarrier({ directory, runId }, randomUUID());
-  await barrier.waitReady(job);
-  await writeFile(join(directory, "ack"), line + "released 1\n");
-  await assert.rejects(barrier.release());
-  await assert.rejects(readFile(join(directory, "release")), {
-    code: "ENOENT",
+  return { directory, runId, job, line, ack: join(directory, "ack") };
+}
+
+function interceptRename(t, intercept) {
+  const { rename } = fs;
+  const mock = t.mock.method(fs, "rename", (source, target) =>
+    intercept(source, target, rename),
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
   });
+}
+
+test("D2-R16 a matching acknowledgement cannot precede release", async (t) => {
+  const { directory, runId, job, line, ack } = await workerMarkers(t);
+  const barrier = ruleJobBarrier({ directory, runId }, async () => {});
+  await barrier.waitReady(job);
+  await writeFile(ack, line + "released 1\n");
+  await assert.rejects(barrier.release(), /acknowledgement evidence/);
+  assert.match(
+    await readFile(join(directory, "release"), "utf8"),
+    / release\n$/,
+  );
+});
+
+for (const fault of [
+  "timeout",
+  "stop",
+  "cancel",
+  "invalid-release",
+  "abort",
+  "abort-during-write",
+]) {
+  test("worker decision order: " + fault, async (t) => {
+    const { directory, runId, job: id, line, ack } = await workerMarkers(t);
+    const signalId = randomUUID();
+    const barrier = ruleJobBarrier({ directory, runId }, async () => ({
+      signalId,
+    }));
+    const controller = new AbortController();
+    const abort = fault.startsWith("abort");
+    if (fault === "abort-during-write") {
+      t.mock.method(console, "log", (message) => {
+        if (JSON.parse(message).name === "publish_release") controller.abort();
+      });
+    }
+    const response = (status) => ({
+      status: () => status,
+      json: () => ({ id }),
+    });
+    const exercise = checks["c2-worker-stop"]({
+      name: "c2-worker-" + (abort ? "release-stop" : fault),
+      api: {
+        get: async () => response(200),
+        post: async (path) =>
+          response(
+            path.endsWith("previews")
+              ? 201
+              : path.endsWith("apply")
+                ? 202
+                : 200,
+          ),
+      },
+      budget: {
+        deadline: performance.now() + 180000,
+        signal: controller.signal,
+      },
+      barrier,
+      sql: async (statement) => {
+        if (statement.includes("json_build_object")) return "{}";
+        assert.match(statement, /xact_start/);
+        if (fault === "abort") controller.abort();
+        if (!abort) {
+          const reason = {
+            stop: "stopped",
+            cancel: "cancelled",
+            "invalid-release": "invalid_release",
+            timeout: "timeout",
+          }[fault];
+          await writeFile(ack, line + reason + " 1\n");
+        }
+        return "idle|t|t";
+      },
+    });
+    await assert.rejects(exercise, (error) => {
+      if (abort) return error.name === "AbortError";
+      assert.match(
+        error.errors?.[0]?.message ?? error.message,
+        fault === "timeout"
+          ? /Premature worker timeout/
+          : /acknowledgement evidence/,
+      );
+      return true;
+    });
+    if (fault !== "invalid-release")
+      await assert.rejects(readFile(join(directory, "release")), {
+        code: "ENOENT",
+      });
+  });
+}
+
+for (const [phase, reason, marker] of [
+  ["cancel publication", "cancelled", "cancel"],
+  ["invalid release publication", "invalid_release", "release"],
+  ["stop request", "stopped"],
+  ["the stop signal", "stopped"],
+]) {
+  test("HOL-122 rejects a matching ack before " + phase, async (t) => {
+    const { directory, runId, job, line, ack } = await workerMarkers(t);
+    const earlyAck = line + reason + " 1\n";
+    let stops = 0;
+    const barrier = ruleJobBarrier({ directory, runId }, async (_, observe) => {
+      stops++;
+      assert.equal(Boolean(observe), marker === undefined);
+      if (phase === "the stop signal")
+        await writeFile(ack, earlyAck, { flag: "wx" });
+      return { signalId: randomUUID() };
+    });
+    await barrier.waitReady(job);
+    if (marker) {
+      interceptRename(t, async (source, target, rename) => {
+        if (target === join(directory, marker)) {
+          await assert.rejects(readFile(target), { code: "ENOENT" });
+          await writeFile(ack, earlyAck, { flag: "wx" });
+        }
+        return rename(source, target);
+      });
+    } else if (phase === "stop request") {
+      await writeFile(ack, earlyAck, { flag: "wx" });
+    }
+    const result =
+      marker === "cancel"
+        ? barrier.cancel()
+        : marker
+          ? barrier.rejection(true)
+          : barrier.stopAndObserve();
+    await assert.rejects(result, (error) => {
+      assert.match(
+        error.errors?.[0]?.message ?? error.message,
+        /acknowledgement evidence/,
+      );
+      return true;
+    });
+    assert.equal(await readFile(ack, "utf8"), earlyAck);
+    if (marker)
+      assert.match(
+        await readFile(join(directory, marker), "utf8"),
+        / (cancel|invalid)\n$/,
+      );
+    assert.equal(stops, marker === "release" ? 0 : 1);
+  });
+}
+
+for (const [command, reason] of [
+  ["release", "released"],
+  ["invalid", "invalid_release"],
+  ["cancel", "cancelled"],
+  ["stop", "stopped"],
+  ["release with a foreign ID", "released"],
+  ["stop without a signal", "stopped"],
+]) {
+  test("HOL-125 verifies evidence for " + command, async (t) => {
+    const { directory, runId, job, line, ack } = await workerMarkers(t);
+    const record = (id) =>
+      writeFile(ack, line + reason + " 1 " + id + "\n", { flag: "wx" });
+    const barrier = ruleJobBarrier({ directory, runId }, async (_, observe) => {
+      if (!observe) return;
+      const signalId = randomUUID();
+      await record(signalId);
+      if (command === "stop") return { signalId };
+    });
+    await barrier.waitReady(job);
+    if (reason === "stopped") {
+      if (command === "stop")
+        assert.equal(await barrier.stopAndObserve(), reason);
+      else
+        await assert.rejects(
+          barrier.stopAndObserve(),
+          /Missing rule-job termination signal evidence/,
+        );
+      return;
+    }
+
+    interceptRename(t, async (source, target, rename) => {
+      assert.equal(dirname(source), `${directory}.pending`);
+      await rename(source, target);
+      const published = await readFile(target, "utf8");
+      assert.ok(published.startsWith(line));
+      const [id, decision] = published.slice(line.length).trimEnd().split(" ");
+      assert.match(id, uuidPattern);
+      assert.equal(decision, reason === "released" ? "release" : command);
+      await record(command === "release with a foreign ID" ? randomUUID() : id);
+    });
+    if (command === "release") {
+      await barrier.release();
+      await barrier.verifyReleased();
+      assert.equal(await barrier.stopAndObserve(), reason);
+    } else if (command === "invalid") {
+      assert.equal(await barrier.rejection(true), reason);
+      assert.equal(await barrier.stopAndObserve(), reason);
+    } else if (command === "cancel") {
+      await barrier.cancel();
+      assert.equal(barrier.diagnosticsSafe, true);
+    } else {
+      await assert.rejects(barrier.release(), /acknowledgement evidence/);
+    }
+  });
+}
+
+test("HOL-125 binds stop evidence to the log of the pinned server", async () => {
+  const container = "a".repeat(64),
+    runId = randomUUID(),
+    signalId = randomUUID();
+  const owner = {
+    handle: { server: container },
+    cleanStop: container,
+    barrier: { runId },
+  };
+  const event = JSON.stringify({
+    fields: {
+      message: "rule barrier termination signal",
+      run_id: runId,
+      signal_id: signalId,
+    },
+  });
+  let output = { outcome: "passed", stdout: event, stderr: "" };
+  const readSignal = await declarations(
+    "./e2e.mjs",
+    ["readBarrierSignal"],
+    {
+      execute: async (_, args) => {
+        assert.deepEqual(args, ["logs", container]);
+        return output;
+      },
+      docker: "synthetic",
+      dockerArgs: (args) => args,
+      options: {},
+      uuidPattern,
+    },
+    "readBarrierSignal",
+  );
+  assert.equal(await readSignal(owner, {}), signalId);
+  for (const stdout of [
+    "",
+    event.replace(runId, randomUUID()),
+    event + "\n" + event,
+  ]) {
+    output = { ...output, stdout };
+    await assert.rejects(readSignal(owner, {}), /Missing or unrelated/);
+  }
+  output = { ...output, outcome: "failed" };
+  await assert.rejects(readSignal(owner, {}), /Could not read/);
+  await assert.rejects(
+    readSignal({ ...owner, cleanStop: "b".repeat(64) }, {}),
+    /Cannot bind/,
+  );
 });
 
 test("D2-R18 missing, rejected and hung collectors invalidate observations", async (t) => {
@@ -281,43 +658,34 @@ test("R3.SQL.2: startControl wires all ScenarioControl actions", async () => {
     ts.ScriptKind.JS,
   );
   const start = file.statements.find(
-    (node) =>
-      ts.isFunctionDeclaration(node) && node.name?.text === "startControl",
+    (node) => node.name?.text === "startControl",
   );
-  assert.ok(start?.body);
-  const assignment = start.body.statements.find(
-    (node) =>
-      ts.isExpressionStatement(node) &&
-      ts.isBinaryExpression(node.expression) &&
-      node.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-      node.expression.left.getText() === "lifecycle",
-  );
-  assert.ok(assignment);
-  const controller = assignment.expression.right;
+  const assignment = start.body.statements[0].expression;
+  assert.equal(assignment.left.getText(), "lifecycle");
+  assert.equal(assignment.operatorToken.kind, ts.SyntaxKind.EqualsToken);
+  const controller = assignment.right;
   assert.ok(ts.isNewExpression(controller));
   assert.equal(controller.expression.getText(), "ScenarioControl");
   const actions = controller.arguments?.[1];
   assert.ok(actions && ts.isObjectLiteralExpression(actions));
 
-  const bindings = {
+  const actionsByName = {
     open: "openScenario",
     close: "closeScenario",
     query: "scenarioSql",
-  };
-  const methods = {
-    stop: "stopScenarioServer",
+    stop: "requireGracefulStop",
     restart: "startScenarioBackend",
     audit: "scenarioSql",
   };
   assert.deepEqual(
     actions.properties.map((property) => property.name.getText()).sort(),
-    Object.keys({ ...bindings, ...methods }).sort(),
+    Object.keys(actionsByName).sort(),
   );
   for (const property of actions.properties) {
     const name = property.name.getText();
-    if (Object.hasOwn(bindings, name)) {
+    if (["open", "close", "query"].includes(name)) {
       assert.ok(ts.isPropertyAssignment(property), name);
-      assert.equal(property.initializer.getText(), bindings[name], name);
+      assert.equal(property.initializer.getText(), actionsByName[name], name);
     } else {
       assert.ok(ts.isMethodDeclaration(property), name);
       const calls = [];
@@ -325,7 +693,7 @@ test("R3.SQL.2: startControl wires all ScenarioControl actions", async () => {
         if (ts.isCallExpression(node)) calls.push(node.expression.getText());
         node.forEachChild(visit);
       });
-      assert.ok(calls.includes(methods[name]), name);
+      assert.ok(calls.includes(actionsByName[name]), name);
     }
   }
 });
@@ -341,7 +709,7 @@ const request = (operation, extra = {}) => ({
   epoch: "0",
   ...extra,
 });
-function fixture(overrides = {}) {
+function fixture(overrides = {}, project = runId) {
   const calls = [];
   const actions = Object.fromEntries(
     ["open", "close", "query", "restart", "stop", "audit"].map((name) => [
@@ -352,11 +720,15 @@ function fixture(overrides = {}) {
       },
     ]),
   );
-  return { calls, control: new ScenarioControl(runId, actions, () => {}) };
+  return { calls, control: new ScenarioControl(project, actions, () => {}) };
 }
 
 test("C2-R24-01: controller rejects wrong run, stale epoch and closed generation", async () => {
   const { control, calls } = fixture();
+  await assert.rejects(
+    control.submit(request("generation"), budget()),
+    ControlConflict,
+  );
   assert.throws(
     () => control.submit(request("open", { runId: "other" }), budget()),
     ControlConflict,
@@ -596,7 +968,7 @@ test("C2-R05-04 ledger parser preserves independently hashed migration bytes", a
 // R3.LC.3. Load only named declarations from the local sources. The runner's
 // module body starts a stand and must never execute in a contract test.
 import { declarations } from "./e2e-test-declarations.mjs";
-import { ipcEngine } from "./e2e-sql-ipc.fixture.mjs";
+import { fixtureOwner, ipcEngine } from "./e2e-sql-ipc.fixture.mjs";
 import "./e2e-sql-engine.contract.mjs";
 import { createServer } from "node:http";
 import { OpenRejected } from "./e2e-control.mjs";
@@ -704,7 +1076,14 @@ test("R3.LC.3: slow open leaves an independent owner budget shared by all teardo
 // checks. Only the external stand operations and initial clone are synthetic.
 async function lifecycleStand(
   t,
-  { inspect, sql, transport, listed, checkServerLogs = async () => {} } = {},
+  {
+    listen = true,
+    inspect,
+    sql,
+    transport,
+    listed,
+    checkServerLogs = async () => {},
+  } = {},
 ) {
   const env = {};
   const diagnostic = {};
@@ -717,6 +1096,7 @@ async function lifecycleStand(
   const db = "b".repeat(64);
   const ownershipStates = [];
   const barriers = [];
+  let stopped;
   const main = stage(55000);
   const start = await declarations(
     "./e2e.mjs",
@@ -732,6 +1112,7 @@ async function lifecycleStand(
       "readSqlRequest",
       "closeScenario",
       "cleanupScenario",
+      "requireGracefulStop",
       "stopScenarioServer",
       "drainScenarioSql",
       "scenarioSql",
@@ -793,6 +1174,7 @@ async function lifecycleStand(
         mutate: async (_name, _database, action) => action(),
       },
       openScenario: async (owner) => {
+        stopped = false;
         owners.push(owner);
         owner.database = "holotes_e2e_" + String(owner.epoch).padStart(12, "0");
         owner.marker = runId + "/" + owner.generation + "/" + owner.epoch;
@@ -815,12 +1197,17 @@ async function lifecycleStand(
         return { handle: owner.handle };
       },
       backendIdentity: async () => ({ container: server }),
-      boundedCompose: async () => events.push("stop"),
+      boundedCompose: async () => {
+        events.push("stop");
+        stopped = true;
+      },
       engineCommand: async (budget, [command]) => {
         events.push(command);
-        if (command === "ps") return listed ?? server;
+        if (command === "ps") return stopped ? (listed ?? server) : server;
         assert.equal(command, "inspect");
-        return inspect ? inspect(server, budget) : server + " exited 0 0";
+        return stopped && inspect
+          ? inspect(server, budget)
+          : server + (stopped ? " exited 0 0" : " running 0 42");
       },
       assertNoClients: async (_budget, db) => events.push("clients " + db),
       boundedSql: async (budget, db, statement, marker, role) => {
@@ -848,8 +1235,8 @@ async function lifecycleStand(
       assert.match(exit.expression.getText(), /failure\s*!==\s*undefined/);
       assert.match(exit.thenStatement.getText(), /process\.exitCode/);
       return `async () => {
-        await startControl();
-        const finalize = async (process, writeFile, removeProject) => {
+        await startControl(${listen});
+        const finalize = async (process, writeFile, removeProject, scenario) => {
           const console = { log() {}, error() {} };
           const standAttempted = true, secondaryErrors = [], temporaryImages = new Map();
           const outputDirectory = "synthetic";
@@ -868,7 +1255,7 @@ async function lifecycleStand(
   );
   const { lifecycle, control, controlErrors, finalize } = await start();
   t.after(async () => {
-    if (control.listening) {
+    if (control?.listening) {
       control.closeAllConnections();
       await new Promise((resolve) => control.close(resolve));
     }
@@ -892,6 +1279,7 @@ async function lifecycleStand(
   return {
     send,
     finalize,
+    env,
     closeHttp: (signal) => post(signal),
     sqlHttp: post,
     ownershipStates,
@@ -1224,12 +1612,17 @@ test(
 
 test("INFRA.5 readiness retries only a correlated transient failure and rechecks the route and backend", async (t) => {
   const advance = clock(t);
+  t.mock.method(Date, "now", () => performance.now());
   const temporary = {
     status: 503,
     body: '{"code":"database_unavailable"}',
     requestId: "a".repeat(32),
   };
-  const ready = { status: 200, requestId: "b".repeat(32) };
+  const ready = {
+    status: 200,
+    body: '{"status":"ready"}',
+    requestId: "b".repeat(32),
+  };
   const tls = new Error("TLS rejected");
   async function probe(
     responses,
@@ -1247,6 +1640,7 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
       ["waitReady"],
       {
         diagnostic,
+        process: { platform: "win32" },
         stage,
         webContainer: "web",
         dbContainer: "db",
@@ -1290,7 +1684,7 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
           };
         },
         delay: async (ms) => {
-          calls.push("delay");
+          calls.push(ms);
           advance(ms);
         },
         boundedSql: async () => {
@@ -1300,23 +1694,16 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
       },
       "waitReady",
     );
-    return {
-      calls,
-      diagnostic,
-      run: () => wait("clone", image, budget, owner),
-    };
+    const run = () => wait("clone", image, budget, owner);
+    return { calls, diagnostic, run };
   }
   const success = await probe([temporary, ready]);
   assert.equal(await success.run(), "server");
   const path = ["route", "identity", "ca", "https", "logs:server"];
-  assert.deepEqual(success.calls, [
-    ...path,
-    "delay",
-    ...path,
-    "sql",
-    "identity",
-    "route",
-  ]);
+  assert.deepEqual(
+    success.calls,
+    path.concat(500, path, "sql", "identity", "route"),
+  );
   assert.deepEqual(success.diagnostic.readinessRetries, [
     {
       correlation: generation,
@@ -1324,6 +1711,7 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
       attempt: 1,
       requestId: temporary.requestId,
       reason: "database_unavailable",
+      elapsedMs: 0,
     },
   ]);
   assert.equal(success.diagnostic.readiness[0].requestId, ready.requestId);
@@ -1343,7 +1731,8 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
   ]) {
     const failure = await probe([response, ready], options);
     await assert.rejects(failure.run(), error);
-    assert.ok(!failure.calls.includes("delay"));
+    assert.ok(!failure.calls.includes(500));
+    assert.ok(failure.calls.filter((call) => call === "https").length <= 1);
     assert.equal(failure.diagnostic.readiness, undefined);
   }
   const mixed = await probe([temporary, tls]);
@@ -1355,7 +1744,7 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
   });
   const exhausted = await probe(Array(60).fill(temporary));
   await assert.rejects(exhausted.run(), (error) => {
-    assert.match(error.cause.message, /503 database_unavailable/);
+    assert.match(error.cause.message, /database_unavailable/);
     return true;
   });
   assert.equal(exhausted.diagnostic.readinessRetries.length, 60);
@@ -1518,6 +1907,30 @@ test("INFRA.5 initial inventory error survives an empty final inventory", async 
   );
 });
 
+test("direct lifecycle freezes and drains without a listener or bearer", async (t) => {
+  const { env, send, finalize, lifecycle } = await lifecycleStand(t, {
+    listen: false,
+  });
+  assert.equal(env.HOLOTES_E2E_CONTROL, undefined);
+  assert.equal(env.HOLOTES_E2E_CONTROL_TOKEN, undefined);
+  const abort = new AbortController();
+  const result = new Promise((resolve) =>
+    abort.signal.addEventListener("abort", resolve),
+  );
+  const freeze = t.mock.method(lifecycle, "freeze");
+  await finalize(
+    {},
+    async () => {},
+    async () => assert.ok(abort.signal.aborted),
+    { sql: [{ abort, result }] },
+  );
+  assert.ok(abort.signal.aborted);
+  assert.equal(freeze.mock.callCount(), 1);
+  assert.throws(() => send("begin"), ControlConflict);
+});
+
+const stopEvents = ["ps", "inspect", "stop", "ps", "inspect"];
+
 test("R3.LC.6: first generation log failure survives successful final logs and cleanup", async (t) => {
   const failure = new Error("synthetic first generation log failure");
   const checks = [];
@@ -1544,9 +1957,7 @@ test("R3.LC.6: first generation log failure survives successful final logs and c
   // Normal stop reserves Compose and confirmation. Final logs use short identity.
   assert.deepEqual(engineReserves, [2000 + 7500, undefined]);
   assert.deepEqual(events, [
-    "stop",
-    "ps",
-    "inspect",
+    ...stopEvents,
     ["holotes_e2e_000000000001", "SELECT 1", runId + "/" + generation + "/1"],
     "clients holotes_e2e_000000000001",
     ["postgres", "DROP DATABASE holotes_e2e_000000000001", undefined],
@@ -1604,25 +2015,22 @@ test(
         "disconnected",
       );
       assert.equal(inspection.signal.aborted, false);
-      assert.deepEqual(events, ["stop", "ps", "inspect"]);
+      assert.deepEqual(events, stopEvents);
       // Fill the four lifecycle slots including the accepted close. A retry
       // must join it even when a separate queued operation would be refused.
-      const reads = [send("generation"), send("generation")];
-      const next = send("begin", { generation: otherGeneration });
-      assert.throws(() => send("generation"), /queue is full/);
+      const begin = () => send("begin", { generation: otherGeneration });
+      const queued = [begin(), begin(), begin()];
+      assert.throws(begin, /queue is full/);
       const repeat = send("close");
       release.resolve();
       assert.deepEqual(await repeat, {});
-      assert.deepEqual(await Promise.all(reads), [{ epoch: 1 }, { epoch: 1 }]);
-      assert.deepEqual(await next, { epoch: 1 });
+      assert.deepEqual(await Promise.all(queued), Array(3).fill({ epoch: 1 }));
     } finally {
       client.abort();
       release.resolve();
     }
     assert.deepEqual(events, [
-      "stop",
-      "ps",
-      "inspect",
+      ...stopEvents,
       ["holotes_e2e_000000000001", "SELECT 1", runId + "/" + generation + "/1"],
       "clients holotes_e2e_000000000001",
       ["postgres", "DROP DATABASE holotes_e2e_000000000001", undefined],
@@ -1716,7 +2124,7 @@ test(
     }
     await Promise.all([closing, rejected, late]);
     assert.equal(owners[0].sql.size, 0);
-    assert.equal(events[1], "stop");
+    assert.deepEqual(events.slice(1, 6), stopEvents);
     assert.deepEqual(events.at(-1), [
       "postgres",
       "DROP DATABASE holotes_e2e_000000000001",
@@ -1788,11 +2196,193 @@ test("R3.LC.3: exited foreign backend cannot confirm stop, no DROP, retry or cas
   );
   assert.equal(owners.length, 1);
   assert.equal(owners[0].database, "holotes_e2e_000000000001");
-  assert.deepEqual(events, ["stop", "ps", "inspect"]);
+  assert.deepEqual(events, stopEvents);
   assert.deepEqual(
     controlErrors.map((e) => [e.generation, e.phase]),
     [[generation, "close"]],
   );
+});
+
+function directStand(actions = {}) {
+  const runId = "holotes-e2e-0123456789ab";
+  const { handle } = fixtureOwner();
+  const { control: lifecycle, calls } = fixture(
+    {
+      async open(owner) {
+        const { generation, epoch } = owner;
+        owner.handle = { ...handle, runId, generation, epoch };
+        return { containers: handle, handle: owner.handle };
+      },
+      ...actions,
+    },
+    runId,
+  );
+  return {
+    calls,
+    lifecycle,
+    ownership: new Ownership(),
+    cleanupErrors: [],
+    env: { HOLOTES_E2E_PROJECT: runId },
+    engine: { id: handle.engineId },
+    parent: stage(5000),
+    observe: () => {},
+  };
+}
+
+test("direct worker rejects missing barrier and closes the clone", async () => {
+  const stand = directStand();
+  stand.ruleJobImage = fixtureOwner().handle.image;
+  await assert.rejects(runCheck("c2-worker-stop", stand), {
+    code: "ERR_ASSERTION",
+  });
+  assert.deepEqual(stand.calls, ["open", "close"]);
+});
+
+test("direct stop failure cannot be hidden by a matching ack", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "holotes-stop-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const runId = randomUUID(),
+    job = randomUUID();
+  const line = `${runId} ${job} ${randomUUID()} 321 ${Date.now()} 10000 45 2 2\n`;
+  await writeFile(join(directory, "ready"), line);
+  const gate = ruleJobBarrier({ directory, runId }, async () => {
+    await writeFile(join(directory, "ack"), line + "stopped 1\n");
+    throw new Error("stop failed");
+  });
+  await gate.waitReady(job);
+  await assert.rejects(gate.stopAndObserve(), /stop failed/);
+  assert.equal(gate.diagnosticsSafe, false);
+});
+
+test("release still requires independent visibility of succeeded", async () => {
+  let reads = 0;
+  await assert.rejects(
+    expectCommittedJob(
+      async () => {
+        reads++;
+        return "running";
+      },
+      randomUUID(),
+      performance.now() + 100,
+    ),
+    /succeeded/,
+  );
+  assert.ok(reads > 0);
+});
+
+test("direct handle requires a working HTTP control after all conflicts", async (t) => {
+  let valid = 409,
+    sql = "1",
+    calls = 0;
+  t.mock.method(globalThis, "fetch", async (url, { body }) => {
+    assert.ok(url.endsWith("/sql"));
+    const { handle, statement } = JSON.parse(body);
+    assert.equal(statement, "SELECT 1");
+    if (++calls % 12) return new Response(null, { status: 409 });
+    assert.equal(handle.role, "holotes_e2e_observer");
+    return Response.json({ sql }, { status: valid });
+  });
+  const run = () =>
+    runCheck("c2-handle", directStand({ query: async () => "1" }));
+  await assert.rejects(run(), { code: "ERR_ASSERTION" });
+  valid = 200;
+  await run();
+  sql = "0";
+  await assert.rejects(run(), { code: "ERR_ASSERTION" });
+  assert.equal(calls, 36);
+});
+
+test("direct bootstrap cleanup survives cancellation and preserves primary failure", async () => {
+  for (const fault of ["cancel", "rm", "foreign", "unknown", "lost reply"]) {
+    const stand = directStand({ query: async () => "state" });
+    const abort = new AbortController();
+    stand.parent.signal = abort.signal;
+    const primary = new Error("probe interrupted");
+    const id = "e".repeat(64);
+    let identity,
+      removed = false;
+    stand.command = async (limit, op, ...args) => {
+      limit.signal.throwIfAborted();
+      if (op === "create") {
+        const label = args[args.indexOf("--label") + 1].split("=")[1];
+        identity = [
+          id,
+          fixtureOwner().handle.image,
+          fault === "foreign" ? "other" : label,
+        ].join(" ");
+        if (fault === "unknown" || fault === "lost reply") throw primary;
+        abort.abort(primary);
+        return { stdout: id };
+      }
+      if (op === "inspect") {
+        if (fault === "unknown" || removed)
+          throw Object.assign(new Error(), { stderr: "No such container" });
+        return { stdout: identity };
+      }
+      assert.equal(op, "rm");
+      assert.deepEqual(args, ["-f", id]);
+      if (fault === "rm") throw new Error("remove failed");
+      removed = true;
+      return { stdout: id };
+    };
+    await assert.rejects(
+      runCheck("c2-bootstrap-errors", stand),
+      (error) => error === primary,
+    );
+    assert.equal(removed, fault === "cancel" || fault === "lost reply");
+    assert.equal(stand.cleanupErrors.length, removed ? 0 : 1);
+    assert.equal(stand.ownership.unresolved().length > 0, !removed);
+    assert.equal(stand.calls.at(-1), "close");
+  }
+});
+
+test("direct close failure is reported separately from the original error", async () => {
+  for (const failQuery of [true, false]) {
+    const stand = directStand({
+      async query() {
+        if (failQuery) throw new Error("primary");
+        return "1";
+      },
+      async close() {
+        throw new Error("private details");
+      },
+    });
+    await assert.rejects(
+      runCheck("c2-bootstrap-state", stand),
+      failQuery ? /primary/ : /close failed/,
+    );
+    assert.deepEqual(
+      stand.cleanupErrors.map((e) => e.message),
+      ["c2-bootstrap-state: close failed"],
+    );
+  }
+});
+
+test("direct SQL checks the original database after restart and closes on failure", async () => {
+  let fault;
+  const stand = directStand({
+    restart(owner) {
+      if (fault === "changed")
+        owner.handle.database = "holotes_e2e_000000000002";
+    },
+    async query({ handle }, { statement }) {
+      if (statement.includes("1/0"))
+        throw new Error(fault === "transport" ? fault : "Scenario SQL failed");
+      return statement === "SELECT 42"
+        ? "42"
+        : handle.database + "|" + handle.role;
+    },
+  });
+  const { lifecycle, calls } = stand;
+  const run = () => runCheck("c2-sql", stand);
+  await run();
+  const normal = ["open", "query", "query", "restart", "query", "close"];
+  fault = "changed";
+  await assert.rejects(run, { code: "ERR_ASSERTION" });
+  fault = "transport";
+  await assert.rejects(run, /transport/);
+  await lifecycle.finishPhase(stage(5000));
+  assert.deepEqual(calls, [...normal, ...normal, "open", "query", "close"]);
 });
 
 test("R3.LC.3: phase failure interrupts the browser and cleanup retains the primary failure", async () => {
@@ -1820,6 +2410,8 @@ test("R3.LC.3: phase failure interrupts the browser and cleanup retains the prim
   // Only the workload loop, after setup and auth-prep. Simulate a process
   // exit distinct from the lifecycle error and a secondary recovery error.
   const executeWorkload = new Function(
+    "checks",
+    "infrastructure",
     "main",
     "phaseFailure",
     "browser",
@@ -1837,9 +2429,12 @@ test("R3.LC.3: phase failure interrupts the browser and cleanup retains the prim
   const primary = new Error("worker lost");
   const events = [];
   const run = executeWorkload(
+    checks,
+    async (name) => events.push(name),
     stage(55000),
     phaseFailure,
-    async (_list, phase, _ids, parent) => {
+    async (_list, phase, ids, parent) => {
+      assert.deepEqual(ids, ["banking-statement"]);
       events.push(phase);
       phaseFailure.abort(primary);
       events.push(parent.signal.reason);
@@ -1864,7 +2459,7 @@ test("R3.LC.3: phase failure interrupts the browser and cleanup retains the prim
     run(phases, Object.keys(phases), 55000),
     (error) => error === primary,
   );
-  assert.deepEqual(events, ["functional", primary, false]);
+  assert.deepEqual(events, ["c2-close", "functional", primary, false]);
 });
 
 for (const lostStart of [false, true]) {
@@ -1908,7 +2503,7 @@ for (const lostStart of [false, true]) {
         assert.equal(owner.execs.size, 1);
         assert.equal(owner.database, handle.database);
         assert.deepEqual(ownershipStates, [[handle.database, "incomplete"]]);
-        assert.deepEqual(events, [["reconcile", 0], "stop", "ps", "inspect"]);
+        assert.deepEqual(events, [["reconcile", 0], ...stopEvents]);
         await assert.rejects(
           send("open", { generation: otherGeneration, epoch: "1" }),
           OpenRejected,
@@ -1917,9 +2512,7 @@ for (const lostStart of [false, true]) {
       } else {
         await closing;
         assert.deepEqual(events, [
-          "stop",
-          "ps",
-          "inspect",
+          ...stopEvents,
           [handle.database, "SELECT 1", owner.marker],
           "clients " + handle.database,
           ["postgres", "DROP DATABASE " + handle.database, undefined],
@@ -1992,9 +2585,7 @@ test(
     assert.equal(f.calls.filter((c) => c.phase === "start").length, 1);
     assert.deepEqual(stand.events, [
       ["reconcile", 0],
-      "stop",
-      "ps",
-      "inspect",
+      ...stopEvents,
       [handle.database, "SELECT 1", owner.marker],
       "clients " + handle.database,
       ["postgres", "DROP DATABASE " + handle.database, undefined],

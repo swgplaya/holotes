@@ -4,6 +4,7 @@
 import { defineConfig } from "@playwright/test";
 
 const baseURL = process.env.HOLOTES_E2E_URL;
+const jobs = process.env.PILOT_DIR;
 // Automatic accessibility snapshots may include values of password fields.
 process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 if (!baseURL || !/^https:\/\/localhost:\d+$/.test(baseURL)) {
@@ -12,19 +13,32 @@ if (!baseURL || !/^https:\/\/localhost:\d+$/.test(baseURL)) {
 export default defineConfig({
   testDir: "./e2e",
   workers: 1,
-  reporter: process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT
+  ...(jobs
+    ? {
+        testMatch: "jobs.spec.ts",
+        forbidOnly: true,
+        projects: [{ name: "chromium" }],
+        outputDir: jobs + "/output",
+      }
+    : {}),
+  reporter: jobs
     ? [
-        ...(!process.env.HOLOTES_E2E_DISCOVERY
-          ? ([
-              ["line"],
-              ...(process.env.GITHUB_ACTIONS ? [["github"]] : []),
-            ] as [string][])
-          : []),
         ["./scripts/e2e-reporter.mjs"],
+        ["json", { outputFile: jobs + "/report.json" }],
       ]
-    : process.env.GITHUB_ACTIONS
-      ? [["line"], ["github"]]
-      : "line",
+    : process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT
+      ? [
+          ...(!process.env.HOLOTES_E2E_DISCOVERY
+            ? ([
+                ["line"],
+                ...(process.env.GITHUB_ACTIONS ? [["github"]] : []),
+              ] as [string][])
+            : []),
+          ["./scripts/e2e-reporter.mjs"],
+        ]
+      : process.env.GITHUB_ACTIONS
+        ? [["line"], ["github"]]
+        : "line",
   use: {
     baseURL,
     browserName: "chromium",

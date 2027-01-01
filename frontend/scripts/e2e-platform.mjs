@@ -8,6 +8,7 @@ import {
   chown,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rename,
@@ -18,6 +19,163 @@ import {
 import { isAbsolute, join } from "node:path";
 import { childEnvironment } from "./e2e-plan.mjs";
 import { capture, prepareLauncher, stage } from "./e2e-process.mjs";
+
+const containerLinks = `set -eu
+for link in /sys/class/net/*; do
+  [ "\${link##*/}" != lo ] || continue
+  read -r index < "$link/ifindex"
+  read -r peer < "$link/iflink"
+  printf '%s %s\\n' "$index" "$peer"
+done`;
+
+export async function serverNetworkReadiness(
+  container,
+  networks,
+  budget,
+  command,
+  fs = { readFile, readdir },
+) {
+  const [count, database, databaseEndpoint, web, webEndpoint] = networks;
+  if (
+    count !== "2" ||
+    ![database, databaseEndpoint, web, webEndpoint].every((id) =>
+      /^[a-f0-9]{64}$/.test(id ?? ""),
+    ) ||
+    database.slice(0, 12) === web.slice(0, 12) ||
+    databaseEndpoint === webEndpoint
+  )
+    throw new Error("Unexpected server network endpoints during readiness");
+
+  const { signal, deadline } = budget;
+  signal.throwIfAborted();
+  const output = await command(
+    stage(3500, budget),
+    ["exec", container, "sh", "-c", containerLinks],
+    "read server interface indices",
+  );
+  const links = output.split("\n").map((line) => line.split(" "));
+  if (
+    links.length !== 2 ||
+    links.some(
+      (pair) =>
+        pair.length !== 2 || pair.some((n) => !/^[1-9]\d{0,9}$/.test(n)),
+    ) ||
+    links[0][0] === links[1][0] ||
+    links[0][1] === links[1][1]
+  )
+    throw new Error("Unexpected server interface indices during readiness");
+
+  const read = async (path) =>
+    (await fs.readFile(path, { encoding: "utf8", signal })).trim();
+  try {
+    // Docker's default bridges carry the network ID prefix. Check visibility
+    // in the runner's netns too: a sysfs mount can expose a different netns.
+    const visible = new Set(
+      (await read("/proc/net/dev"))
+        .split("\n")
+        .map((line) => line.split(":")[0].trim()),
+    );
+    const peers = await Promise.all(
+      [database, web].map(async (network) => {
+        const bridge = `br-${network.slice(0, 12)}`;
+        if (!visible.has(bridge))
+          throw new Error(
+            "Server network bridge is outside the runner namespace",
+          );
+        const ports = `/sys/class/net/${bridge}/brif`;
+        const matches = (
+          await Promise.all(
+            (await fs.readdir(ports)).map(async (port) => {
+              // brif links point to brport, under the peer netdevice.
+              const path = `${ports}/${port}/..`;
+              const host = await read(`${path}/ifindex`).catch((error) => {
+                if (error.code !== "ENOENT") throw error;
+                return null; // An unrelated port may disappear during enumeration.
+              });
+              const pair = links.find(([, index]) => index === host);
+              return pair && { port, path, host, inner: pair[0] };
+            }),
+          )
+        ).filter(Boolean);
+        if (matches.length !== 1 || !visible.has(matches[0].port))
+          throw new Error(
+            "Server network has no unique peer in the runner namespace",
+          );
+        const peer = matches[0];
+        if ((await read(`${peer.path}/iflink`)) !== peer.inner)
+          throw new Error(
+            "Server network interface indices do not match its peer",
+          );
+        return peer;
+      }),
+    );
+    if (peers[0].host === peers[1].host)
+      throw new Error("Server networks share a host peer during readiness");
+
+    const addresses = (await read("/proc/net/if_inet6")).split("\n");
+    const ready = await Promise.all(
+      peers.map(async ({ port, host, path }) => {
+        const config = `/proc/sys/net/ipv6/conf/${port}`;
+        const [carrier, disabled, mode] = await Promise.all([
+          read(`${path}/carrier`),
+          read(`${config}/disable_ipv6`),
+          read(`${config}/addr_gen_mode`),
+        ]);
+        if (
+          !/^[01]$/.test(carrier) ||
+          !/^[01]$/.test(disabled) ||
+          !/^[0-3]$/.test(mode)
+        )
+          throw new Error("Invalid server peer link or IPv6 configuration");
+        let local = false,
+          tentative = false;
+        for (const line of addresses) {
+          const [address, index, prefix, scope, flags, name, extra] = line
+            .trim()
+            .split(/\s+/);
+          const sameIndex = String(Number.parseInt(index, 16)) === host;
+          if (name !== port && !sameIndex) continue;
+          if (
+            name !== port ||
+            !sameIndex ||
+            extra !== undefined ||
+            !/^[a-f0-9]{32}$/.test(address) ||
+            ![index, prefix, scope, flags].every((value) =>
+              /^[a-f0-9]{2,8}$/.test(value ?? ""),
+            )
+          )
+            throw new Error("Conflicting server peer IPv6 state");
+          const state = Number.parseInt(flags, 16);
+          if (state & 0x08)
+            throw new Error(
+              "Server peer IPv6 duplicate address detection failed",
+            );
+          tentative ||= Boolean(state & 0x44); // IFA_F_TENTATIVE or IFA_F_OPTIMISTIC
+          local ||= /^fe[89ab]/.test(address);
+        }
+        return (
+          carrier === "1" &&
+          !tentative &&
+          (local || disabled === "1" || mode === "1")
+        );
+      }),
+    );
+    signal.throwIfAborted();
+    if (performance.now() >= deadline)
+      throw new Error("Server network readiness deadline elapsed");
+    return {
+      peers: peers.map(({ host, inner }) => `${host}/${inner}`).join(" "),
+      ready: ready.every(Boolean),
+    };
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error.code)
+      throw new Error(
+        "Cannot read server network readiness in the runner namespace",
+      );
+    throw error;
+  }
+}
 
 export async function localEngine(docker, plan, options, budget) {
   const cli = (args, label) => capture(docker, args, options, label, budget);

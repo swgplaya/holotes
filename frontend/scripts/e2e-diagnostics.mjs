@@ -33,6 +33,9 @@ const phases = [
   "template",
   "control",
   "functional",
+  "import",
+  "rules",
+  "clear",
   "finish",
   "cleanup",
   "unknown",
@@ -91,15 +94,14 @@ const matcherNames = new Set([
 const idPattern = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const sourceFiles = new Set([
   "frontend/e2e/scenario.ts",
+  "frontend/e2e/rule-worker.ts",
+  "frontend/e2e/jobs.spec.ts",
+  "frontend/e2e/job-stories.ts",
   "frontend/e2e/rules.spec.ts",
+  "frontend/e2e/rules-client.spec.ts",
   "frontend/e2e/rules-jobs.spec.ts",
   "frontend/e2e/identity.spec.ts",
   "frontend/e2e/clear-jobs.spec.ts",
-  "frontend/e2e/c2-teardown.spec.ts",
-  "frontend/e2e/c2-readiness.spec.ts",
-  "frontend/e2e/c2-postgres.spec.ts",
-  "frontend/e2e/c2-isolation.spec.ts",
-  "frontend/e2e/c2-bootstrap.spec.ts",
   "frontend/e2e/banking.spec.ts",
   "backend/crates/server/tests/postgres.rs",
 ]);
@@ -437,6 +439,7 @@ function validPrimary(value) {
     value.test !== null &&
     ![
       "postgres_foundation",
+      "paired_session_isolation",
       "tz_fresh",
       "tz_miss",
       "tz_success",
@@ -655,6 +658,8 @@ function validReport(value) {
       "passed",
       "failed",
       "skipped",
+      "started",
+      "unknown",
       "unexecuted",
       "unexecutedIds",
       "lastStarted",
@@ -678,6 +683,9 @@ function validReport(value) {
   )
     return false;
   if (!reportStates.includes(value.state)) return false;
+  for (const key of ["started", "unknown"])
+    if (Object.hasOwn(value, key) && !integer(value[key], 0, 10000))
+      return false;
   if (
     value.status !== null &&
     !["passed", "failed", "timedout", "interrupted", "unknown"].includes(

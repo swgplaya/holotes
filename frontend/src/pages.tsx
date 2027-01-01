@@ -107,7 +107,27 @@ function useTask(onError: Common["onError"]) {
   return { run, busy, error, setError };
 }
 
-export function Profile({ t, locale, onError, user, onUser }: UserProps) {
+interface ProfileProps extends UserProps {
+  onChangePassword: (
+    current: FormDataEntryValue | null,
+    password: string,
+  ) => Promise<boolean>;
+  sessionsRevision: number;
+  isCurrentSession: () => boolean;
+  onRevoked: () => void;
+}
+
+export function Profile({
+  t,
+  locale,
+  onError,
+  user,
+  onUser,
+  onChangePassword,
+  sessionsRevision,
+  isCurrentSession,
+  onRevoked,
+}: ProfileProps) {
   const [sessions, setSessions] = useState<Session[]>();
   const [notice, setNotice] = useState<
     "profile-saved" | "profile-password-changed"
@@ -122,10 +142,10 @@ export function Profile({ t, locale, onError, user, onUser }: UserProps) {
     let current = true;
     read<Session[]>("/sessions")
       .then((value) => {
-        if (current) setSessions(value);
+        if (current && isCurrentSession()) setSessions(value);
       })
       .catch((issue) => {
-        if (current) {
+        if (current && isCurrentSession()) {
           setError(issue);
           onError(issue);
         }
@@ -133,7 +153,21 @@ export function Profile({ t, locale, onError, user, onUser }: UserProps) {
     return () => {
       current = false;
     };
-  }, [onError, setError]);
+  }, [onError, setError, sessionsRevision, isCurrentSession]);
+
+  async function revoke(id: string) {
+    try {
+      await write("DELETE", `/sessions/${id}`);
+    } catch (issue) {
+      if (isCurrentSession()) throw issue;
+      return;
+    }
+    // Focus can remount Profile while the same session's DELETE is pending.
+    if (isCurrentSession()) {
+      setSessions(undefined);
+      onRevoked();
+    }
+  }
 
   return (
     <>
@@ -150,12 +184,18 @@ export function Profile({ t, locale, onError, user, onUser }: UserProps) {
             onSubmit={(event) => {
               const { data } = form(event);
               void run(async () => {
-                onUser(
-                  await write<User>("PATCH", "/profile", {
+                let updated: User;
+                try {
+                  updated = await write<User>("PATCH", "/profile", {
                     locale: data.get("locale"),
                     version: user.version,
-                  }),
-                );
+                  });
+                } catch (issue) {
+                  if (isCurrentSession()) throw issue;
+                  return;
+                }
+                if (!isCurrentSession()) return;
+                onUser(updated);
                 setNotice("profile-saved");
               });
             }}
@@ -181,15 +221,17 @@ export function Profile({ t, locale, onError, user, onUser }: UserProps) {
             onSubmit={(event) => {
               const { element, data } = form(event);
               void run(async () => {
-                await write("POST", "/profile/password", {
-                  current_password: data.get("current"),
-                  new_password: newPassword(data),
-                });
+                if (
+                  !(await onChangePassword(
+                    data.get("current"),
+                    newPassword(data),
+                  ))
+                )
+                  return;
                 element.reset();
                 setPasswordRevision((revision) => revision + 1);
                 setNotice("profile-password-changed");
-                onUser(await read<User>("/profile"));
-                setSessions(await read<Session[]>("/sessions"));
+                setSessions(undefined);
               });
             }}
           >
@@ -246,12 +288,7 @@ export function Profile({ t, locale, onError, user, onUser }: UserProps) {
                       <button
                         type="button"
                         disabled={busy}
-                        onClick={() =>
-                          void run(async () => {
-                            await write("DELETE", `/sessions/${session.id}`);
-                            setSessions(await read<Session[]>("/sessions"));
-                          })
-                        }
+                        onClick={() => void run(() => revoke(session.id))}
                       >
                         {t("profile-session-revoke")}
                       </button>

@@ -10,6 +10,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:https";
 import { trustedHealth } from "./e2e-postgres.mjs";
+import { checks } from "./e2e-infrastructure.mjs";
+import { stage } from "./e2e-process.mjs";
 
 const run = promisify(execFile);
 test(
@@ -51,7 +53,7 @@ test(
         res.writeHead(404).end();
         return;
       }
-      res.writeHead(200, { "x-request-id": "test-request-id" }).end("ready");
+      res.writeHead(200, { "x-request-id": "a".repeat(32) }).end("ready");
     });
     await new Promise((resolve, reject) => {
       server.once("error", reject);
@@ -72,7 +74,7 @@ test(
       );
     assert.deepEqual(await probe("localhost", valid.cert), {
       status: 200,
-      requestId: "test-request-id",
+      requestId: "a".repeat(32),
       body: "ready",
     });
     await assert.rejects(probe("localhost", wrong.cert), {
@@ -82,5 +84,10 @@ test(
       code: "ERR_TLS_CERT_ALTNAME_INVALID",
     });
     assert.equal((await probe("localhost", valid.cert, "/wrong")).status, 404);
+    await checks["c2-readiness-negative"]({
+      origin: `https://localhost:${port}`,
+      ca: () => valid.cert,
+      budget: stage(15000),
+    });
   },
 );

@@ -14,10 +14,12 @@ import {
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { baseline } from "./e2e-baseline.mjs";
+import { inventoryWithChecks } from "./e2e-infrastructure.mjs";
 import { classify, scenarios, timers, verifyBudgets } from "./e2e-budgets.mjs";
 import { declarations } from "./e2e-test-declarations.mjs";
 import { launchPlan, selectScenarios, childEnvironment } from "./e2e-plan.mjs";
 import Reporter from "./e2e-reporter.mjs";
+import { selectionFor } from "./e2e-x100.mjs";
 
 const frontend = fileURLToPath(new URL("../", import.meta.url));
 let root, inventory, classification;
@@ -54,14 +56,14 @@ before(async () => {
   const { status, tests } = JSON.parse(await readFile(report, "utf8"));
   assert.equal(status, "passed");
   assert.ok(tests.every((t) => !t.attempts.length));
-  inventory = tests;
-  classification = classify(tests);
+  inventory = inventoryWithChecks(tests);
+  classification = classify(inventory);
 });
 after(async () => {
   if (root) await rm(root, { recursive: true, force: true });
 });
 
-test("full Playwright list, no execution, policy and current sources", async () => {
+test("full functional inventory, no execution, policy and current sources", async () => {
   assert.equal(inventory.length, Object.keys(scenarios).length);
   assert.equal(
     classification.baseline.length,
@@ -144,12 +146,22 @@ test("every ID, phase, prerequisites and ordinary default", () => {
       ...s.requested,
     ]);
   }
-  const full = selectScenarios(launchPlan([], {}), inventory);
+  const plan = launchPlan([], {});
+  const functional = inventory
+    .filter((x) => x.phase === "functional")
+    .map((x) => x.id);
+  assert.deepEqual(selectScenarios(plan, inventory).requested, functional);
+  const x1 = choose().requested;
   assert.deepEqual(
-    full.requested,
-    inventory.filter((x) => x.phase === "functional").map((x) => x.id),
+    x1,
+    functional.filter((id) => scenarios[id].kind !== "temporal"),
   );
-  assert.equal(full.requested.length - choose().requested.length, 30);
+  const x100 = selectionFor(plan, inventory).selection.requested;
+  for (const id of ["jobs-post-409", "jobs-poll-404", "jobs-terminal"]) {
+    assert.ok(functional.includes(id));
+    assert.equal(x1.includes(id), id === "jobs-terminal");
+    assert.ok(!x100.includes(id));
+  }
   assert.equal(
     childEnvironment({ HOLOTES_E2E_X1_EVENTS: "ignored" })
       .HOLOTES_E2E_X1_EVENTS,
@@ -299,7 +311,7 @@ function fixture(id = clear) {
       });
       emit("importCleanup", { series });
     }
-  } else {
+  } else if (["rules", "clear"].includes(scenarios[id].phase)) {
     const phase = scenarios[id].phase;
     http(phase + "Enqueue", 202);
     http(phase + "Poll", 200, { jobId, parentMs: 90000 });
@@ -326,7 +338,7 @@ function fixture(id = clear) {
   }
   return { id, d, events, processes, get, emit, http, fail };
 }
-async function run({ d, events, processes }, extra = "") {
+async function run({ d, events, processes, extended = false }, extra = "") {
   const outputDirectory = await mkdtemp(join(root, "case-"));
   const eventFile = join(outputDirectory, "observations.jsonl");
   await writeFile(eventFile, lines(events) + extra);
@@ -335,6 +347,7 @@ async function run({ d, events, processes }, extra = "") {
     outputDirectory,
     eventFile,
     diagnostic: d,
+    extended,
     runId: "unit",
     classification,
     images: {},
@@ -355,6 +368,119 @@ async function run({ d, events, processes }, extra = "") {
     group: (op) => report.groups.find((e) => e.operation === op),
   };
 }
+
+function directFixture() {
+  const f = fixture("c2-acl");
+  f.events = f.events.filter((e) =>
+    ["scenario", "fixture-open", "fixture-close"].includes(e.operation),
+  );
+  f.processes = f.processes.filter((p) => !p.phase.endsWith(" functional"));
+  return f;
+}
+
+test("direct checks require a real attempt and lifecycle without browser events", async () => {
+  const f = directFixture();
+  assert.equal((await run(f)).completeness, "COMPLETE");
+  f.d.lifecycle.pop();
+  assert.equal((await run(f)).completeness, "INCOMPLETE");
+});
+
+test("direct execution failures differ from assertions at both baseline scales", async () => {
+  for (const extended of [false, true]) {
+    const f = directFixture();
+    f.extended = extended;
+    assert.equal((await run(f)).infrastructure, "PASS");
+    f.d.failedCheckId = f.id;
+    f.d.status = "failed";
+    f.d.results[f.id].status = "failed";
+    f.get("scenario").outcome = "failed";
+    f.d.exitCode = 1;
+    assert.equal((await run(f)).infrastructure, "FAIL");
+    f.get("scenario").assertion = f.d.results[f.id].assertion = true;
+    const report = await run(f);
+    assert.equal(report.correctness, "FAIL");
+    assert.equal(report.infrastructure, "PASS");
+  }
+});
+
+test("isolated ×1 needs both the browser attempt and confirmed installation", async () => {
+  const f = fixture("jobs-two-tabs");
+  f.events = f.events.filter((e) => e.operation === "scenario");
+  f.d.lifecycle = [];
+  f.processes.at(-1).phase = "Playwright run jobs";
+  assert.notEqual((await run(f)).correctness, "PASS");
+  f.d.jobs = "passed";
+  assert.equal((await run(f)).completeness, "COMPLETE");
+  f.events.pop();
+  assert.notEqual((await run(f)).correctness, "PASS");
+});
+
+test("client rule diagnostics require functional evidence and reject live fixture events", async () => {
+  const live = "identity-admin";
+  for (const [id, extended] of [
+    ["jobs-submit-forbidden", false],
+    ["jobs-poll-forbidden", false],
+    ["jobs-submit-forbidden", true],
+  ]) {
+    function withLiveNeighbor() {
+      const f = fixture(id);
+      const neighbor = fixture(live);
+      f.extended = extended;
+      f.events = f.events.filter((e) => e.operation === "scenario");
+      f.events.push(...neighbor.events.filter((e) => e.scenario === live));
+      f.d.scenarios.selected.push(live);
+      f.d.scenarios.requested.push(live);
+      f.d.results[live] = neighbor.d.results[live];
+      return f;
+    }
+    const report = await run(withLiveNeighbor());
+    assert.deepEqual(
+      [
+        report.correctness,
+        report.completeness,
+        report.collector,
+        report.performance,
+      ],
+      ["PASS", "COMPLETE", "PASS", "WITHIN"],
+    );
+    const mutations = {
+      "missing attempt": (f) =>
+        f.events.splice(f.events.indexOf(f.get("scenario")), 1),
+      "missing functional process": (f) =>
+        (f.processes = f.processes.filter(
+          (p) => p.phase !== "Playwright run functional",
+        )),
+      "missing functional list": (f) =>
+        (f.processes = f.processes.filter(
+          (p) => p.phase !== "Playwright list functional",
+        )),
+      "duplicate attempt": (f) => f.events.push({ ...f.get("scenario") }),
+      "skipped attempt": (f) =>
+        Object.assign(f.d.results[id], { executed: false, status: "skipped" }),
+      "wrong ID": (f) => (f.get("scenario").scenario = live),
+      "fixture for the browser-only path": (f) =>
+        f.events.push({
+          scenario: id,
+          operation: "fixture-open",
+          generation: jobId,
+          durationMs: 10,
+          retry: 0,
+          outcome: "passed",
+        }),
+      "missing event for the live neighbor": (f) =>
+        (f.events = f.events.filter(
+          (e) => e.scenario !== live || e.operation !== "fixture-contexts",
+        )),
+    };
+    for (const [name, damage] of Object.entries(mutations)) {
+      const f = withLiveNeighbor();
+      damage(f);
+      const rejected = await run(f);
+      assert.equal(rejected.completeness, "INCOMPLETE", name);
+      assert.equal(rejected.performance, "INCOMPLETE", name);
+    }
+  }
+});
 
 test("banking producers correlate client and server using only safe fields", async () => {
   const events = [];
@@ -466,10 +592,10 @@ test("source manifest and both build contexts agree on diagnostic files", async 
     "baseline",
     "baseline.test",
     "budget6-financial.test",
-    "budget6-verdict.test",
     "budget6-idempotency.test",
     "budget6-mixed.test",
     "budget6-discovery.test",
+    "infrastructure",
     "budget6-profile.test",
     "budget6-isolation.test",
     "budget6-postgres.test",
@@ -707,6 +833,7 @@ test("collector, cleanup, incomplete execution and timing-only failure", async (
   delete f.d.results[clear];
   r = await run(f);
   assert.equal(r.results[clear].status, "NOT RUN");
+  assert.equal(r.correctness, "INCONCLUSIVE");
   assert.equal(r.completeness, "INCOMPLETE");
   assert.equal(r.collector, "PASS");
 });

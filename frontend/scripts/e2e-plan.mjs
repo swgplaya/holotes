@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 
+export const tabs = "jobs-two-tabs",
+  clear = "clear-retry-accepted";
+export const jobStories = [tabs, clear];
 export const imageIdPattern = /^sha256:[a-f0-9]{64}$/;
 const contextPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/;
 const idPattern = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;

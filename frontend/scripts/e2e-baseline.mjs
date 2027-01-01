@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: 2026 swgplaya
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { jobStories } from "./e2e-plan.mjs";
+import { checks } from "./e2e-infrastructure.mjs";
 import {
   timers,
   scenarios,
@@ -32,7 +34,16 @@ const valid = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0;
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const serverOperation =
   /^(elapsed_ms|parse_ms|queue_wait_ms|begin_ms|lock_wait_ms|commit_ms|facts_ms|links_ms|chunk-(facts|links|conflicts|prepare)|sqlFailure)$/;
-const fixture = /^fixture-(open|close|audit|cancel|contexts|stop)$/;
+const fixture =
+  /^fixture-(begin|open|context|page|navigation|login|csrf|users|context-close|close|audit|cancel|contexts|stop)$/;
+export const clientRuleDiagnosticIds = Object.freeze([
+  "jobs-unavailable-locks",
+  "jobs-unavailable-storage",
+  "jobs-post-failure",
+  "jobs-submit-forbidden",
+  "jobs-poll-invalid",
+  "jobs-poll-forbidden",
+]);
 const request = /^(preview|confirm|(?:clear|rules)(?:Poll|Enqueue))$/;
 // Reject unknown fields before copying anything from the shared event stream.
 /** @param {Record<string,any>} e */
@@ -85,6 +96,7 @@ function validEvent(e) {
         if (typeof value !== "boolean") return false;
         break;
       case "durationMs":
+      case "remainingMs":
       case "lowerMs":
       case "parentMs":
         if (!valid(value)) return false;
@@ -107,6 +119,8 @@ function validEvent(e) {
     }
   }
   const op = e.operation;
+  if (e.remainingMs !== undefined && (!e.scenario || !fixture.test(op)))
+    return false;
   if (op === "profileCount" || op === "clearRequestCount")
     return (
       e.retry === 0 &&
@@ -212,8 +226,8 @@ function summarize(key, samples) {
 }
 
 /** @param {{runId:string,outputDirectory:string,eventFile:string,classification?:object,images:object,extended?:boolean,
- * diagnostic:{scenarios?:{selected:string[],requested:string[],prerequisites:string[]},
- * results?:Record<string,{executed:boolean,status:string}>,processLogWriteFailed?:boolean,
+ * diagnostic:{jobs?:string,scenarios?:{selected:string[],requested:string[],prerequisites:string[]},
+ * results?:Record<string,{executed:boolean,status:string,assertion?:boolean}>,failedCheckId?:string,processLogWriteFailed?:boolean,
  * collectionFailed?:boolean,failedCheck?:string,controlErrors?:unknown[],cleanup:string,
  * lifecycle?:Array<{phase:string,operation?:string,generation?:string,durationMs:number,state:string,budgetMs:number,interruption?:string}>,
  * status:string,exitCode:number,sourceSetId?:string,node:string,checks:{playwright?:string}}}} options */
@@ -259,7 +273,10 @@ export async function baseline({
   const groups = new Map();
   let collectorFailed = Boolean(d.processLogWriteFailed || d.collectionFailed);
   let infrastructureFailed = Boolean(
-    d.failedCheck || d.controlErrors?.length || d.cleanup === "failed",
+    d.failedCheck ||
+    (d.failedCheckId && !d.results?.[d.failedCheckId]?.assertion) ||
+    d.controlErrors?.length ||
+    d.cleanup === "failed",
   );
   if (!classification || !selected.length) gaps.add("selection");
   /** @param {string} path */
@@ -481,7 +498,7 @@ export async function baseline({
   }
   for (const p of await lines(join(outputDirectory, "processes.jsonl"))) {
     const match =
-      /^Playwright (run|list) (all|setup|auth-prep|functional|import|rules|clear)$/.exec(
+      /^Playwright (run|list) (all|setup|auth-prep|functional|jobs|import|rules|clear)$/.exec(
         p.phase,
       );
     if (!match) {
@@ -515,7 +532,13 @@ export async function baseline({
     }
     seen.add(p.phase);
     const [, action, phase] = match;
-    const count = selected.filter((id) => scenarios[id].phase === phase).length;
+    const count = selected.filter(
+      (id) =>
+        !Object.hasOwn(checks, id) &&
+        (action === "run" && jobStories.includes(id)
+          ? "jobs"
+          : scenarios[id].phase) === phase,
+    ).length;
     if (!count && !(phase === "all" && action === "list")) {
       collectorFailed = true;
       continue;
@@ -523,13 +546,15 @@ export async function baseline({
     const limit =
       action === "list"
         ? timers.list.originalMs
-        : Number(timers.phase.originalMs) +
-          count *
-            Number(
-              timers[
-                phase === "functional" ? "functionalCase" : "benchmarkCase"
-              ].originalMs,
-            );
+        : phase === "jobs"
+          ? 60000
+          : Number(timers.phase.originalMs) +
+            count *
+              Number(
+                timers[
+                  phase === "functional" ? "functionalCase" : "benchmarkCase"
+                ].originalMs,
+              );
     if (
       p.interruption ||
       !p.closed ||
@@ -555,7 +580,9 @@ export async function baseline({
   }
   for (const phase of new Set([
     "all",
-    ...selected.map((id) => scenarios[id].phase),
+    ...selected
+      .filter((id) => !Object.hasOwn(checks, id))
+      .map((id) => scenarios[id].phase),
   ]))
     if (!seen.has("Playwright list " + phase)) gaps.add(phase + ":list");
   for (const entry of d.lifecycle ?? []) {
@@ -563,7 +590,6 @@ export async function baseline({
       (entry.phase === "http" &&
         ![
           "begin",
-          "generation",
           "open",
           "open-clear-classified",
           "open-rules-concurrent",
@@ -610,6 +636,8 @@ export async function baseline({
     const attempts = samples.filter((e) => e.operation === "scenario");
     const result = d.results?.[id];
     const phase = scenarios[id].phase;
+    const isolated = jobStories.includes(id);
+    const direct = Object.hasOwn(checks, id);
     /** @param {string} op @param {number} [series] */
     const has = (op, series) =>
       samples.some(
@@ -623,14 +651,28 @@ export async function baseline({
     )
       gaps.add(id + ":result");
     if (
+      !direct &&
       !raw.some(
         (e) =>
-          e.scenario === "runner" && e.operation === "run" && e.phase === phase,
+          e.scenario === "runner" &&
+          e.operation === "run" &&
+          e.phase === (isolated ? "jobs" : phase),
       )
     )
       gaps.add(phase + ":process");
-    if (!["setup", "auth-prep"].includes(phase)) {
-      for (const op of ["fixture-open", "fixture-contexts", "fixture-close"])
+    if (isolated) {
+      if (d.jobs !== "passed") gaps.add(id + ":installation");
+    } else if (clientRuleDiagnosticIds.includes(id)) {
+      if (
+        samples.some(
+          (e) => fixture.test(e.operation) || e.phase === "lifecycle",
+        )
+      )
+        gaps.add(id + ":unexpected-fixture");
+    } else if (!["setup", "auth-prep"].includes(phase)) {
+      for (const op of direct
+        ? ["fixture-open", "fixture-close"]
+        : ["fixture-open", "fixture-contexts", "fixture-close"])
         if (!has(op)) gaps.add(id + ":" + op);
       if (
         new Set(
@@ -751,6 +793,7 @@ export async function baseline({
         e.lost,
     );
     const pass =
+      (!isolated || d.jobs === "passed") &&
       !!result?.executed &&
       result.status === "passed" &&
       !ambiguous &&

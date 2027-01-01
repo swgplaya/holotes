@@ -138,6 +138,78 @@ fn database(role: DatabaseRole) -> DatabaseConfig {
     }
 }
 
+// The browser pair checks deployment and data separation. Here we exercise
+// the profile handler's principal lookup with synthetic, non-secret DB fixtures.
+#[tokio::test]
+#[ignore = "requires two fresh loopback test clusters, HOLOTES_TEST_DB_PORT and HOLOTES_TEST_PEER_PORT"]
+async fn paired_session_isolation() {
+    use holotes_application::identity::Error;
+    use holotes_postgres::identity::{Access, IdentityStore};
+
+    async fn installation(port: u16) -> IdentityStore {
+        let pool = |role| {
+            DatabaseConfig {
+                port,
+                ..database(role)
+            }
+            .pool(role)
+        };
+        let db = pool(DatabaseRole::Migrator);
+        migrate(&db).await.unwrap();
+        identity::assert_empty(&db).await;
+        IdentityStore(db)
+            .bootstrap(
+                "Fixture",
+                "Europe/Moscow",
+                "fixture-admin",
+                "synthetic-hash",
+            )
+            .await
+            .unwrap();
+        IdentityStore(pool(DatabaseRole::Runtime))
+    }
+
+    let port = database(DatabaseRole::Runtime).port;
+    let peer = std::env::var("HOLOTES_TEST_PEER_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(port, peer);
+    let b = installation(port).await;
+    let c = installation(peer).await;
+    async fn login(store: &IdentityStore, token_hash: &'static [u8]) -> Access<'static> {
+        let credentials = store.credentials("fixture-admin").await.unwrap().unwrap();
+        let user = store
+            .login(credentials, token_hash, None, 3600, None)
+            .await
+            .unwrap();
+        let access = Access {
+            token_hash,
+            idle: 1800,
+            request: None,
+        };
+        assert_eq!(store.principal(&access).await.unwrap().user.id, user.id);
+        access
+    }
+
+    let local = login(&b, &[1; 32]).await;
+    let initial = login(&c, &[2; 32]).await;
+    assert!(matches!(
+        b.principal(&initial).await,
+        Err(Error::Unauthorized)
+    ));
+    c.revoke(&initial, None).await.unwrap();
+    let renewed = login(&c, &[3; 32]).await;
+    for (store, absent) in [(&b, &renewed), (&c, &local), (&c, &initial)] {
+        assert!(matches!(
+            store.principal(absent).await,
+            Err(Error::Unauthorized)
+        ));
+    }
+    b.principal(&local).await.unwrap();
+    c.principal(&renewed).await.unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires a freshly bootstrapped disposable loopback PostgreSQL cluster"]
 async fn postgres_foundation() {

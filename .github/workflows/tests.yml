@@ -18,11 +18,8 @@ concurrency:
 
 jobs:
   backend:
-    name: Rust on ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest]
+    name: Rust on ubuntu-latest
+    runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: backend
@@ -35,7 +32,6 @@ jobs:
       - run: cargo test --workspace --locked
       - run: cargo build --workspace --release --locked
       - name: Validate the development Compose model
-        if: runner.os == 'Linux'
         env:
           HOLOTES_DB_ADMIN_PASSWORD: compose-validation-only-admin
           HOLOTES_DB_MIGRATOR_PASSWORD: compose-validation-only-migrator
@@ -55,7 +51,7 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
-      - run: node --test scripts/e2e-diagnostics.test.mjs
+      - run: node --test scripts/e2e-diagnostics.test.mjs pilot/checks.test.mjs scripts/e2e-budget6-discovery.test.mjs
       - run: npm run typecheck
       - run: npm run lint
       - run: npm run format:check

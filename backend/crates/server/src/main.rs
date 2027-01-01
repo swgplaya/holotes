@@ -184,8 +184,16 @@ async fn run(
     let signal = termination_signal().map_err(|_| "signal registration failed")?;
     let (worker_stop, worker_rx) = tokio::sync::watch::channel(false);
     let stop_on_signal = worker_stop.clone();
+    #[cfg(test)]
+    let record_signal = barrier
+        .as_ref()
+        .map(rule_job_test_server::Barrier::signal_recorder);
     let shutdown = async move {
         signal.await;
+        #[cfg(test)]
+        if let Some(record_signal) = record_signal {
+            record_signal();
+        }
         stop_on_signal.send_replace(true);
     };
     let http = config.http;
@@ -336,7 +344,12 @@ mod cli_text;
 mod rule_job_test_server {
     use super::{Config, DatabaseRole, IdentityStore, init_tracing, run};
     use holotes_application::identity::Error;
-    use std::{io, path::PathBuf, time::Duration};
+    use std::{
+        io,
+        path::PathBuf,
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
     use tokio::{
         fs,
         io::{AsyncReadExt, AsyncWriteExt},
@@ -352,6 +365,7 @@ mod rule_job_test_server {
     pub(super) struct Barrier {
         directory: PathBuf,
         run_id: Uuid,
+        signal_id: Arc<OnceLock<Uuid>>,
     }
 
     #[test]
@@ -377,12 +391,31 @@ mod rule_job_test_server {
             .expect("test server runtime failed")
             .block_on(async {
                 let pool = config.database.pool(role);
-                run(config, pool, Some(Barrier { directory, run_id })).await
+                run(
+                    config,
+                    pool,
+                    Some(Barrier {
+                        directory,
+                        run_id,
+                        signal_id: Arc::default(),
+                    }),
+                )
+                .await
             })
             .expect("test server failed");
     }
 
     impl Barrier {
+        pub(super) fn signal_recorder(&self) -> impl FnOnce() + use<> {
+            let run_id = self.run_id;
+            let signal_id = Arc::clone(&self.signal_id);
+            move || {
+                let id = Uuid::new_v4();
+                tracing::info!(%run_id, signal_id = %id, "rule barrier termination signal");
+                let _ = signal_id.set(id);
+            }
+        }
+
         pub(super) async fn execute(
             self,
             store: &IdentityStore,
@@ -430,23 +463,27 @@ mod rule_job_test_server {
                 "{} {job_id} {wait_id} {pid} {now} {budget} {prepare_ms} {size} {idle}\n",
                 self.run_id
             );
-            let outcome = if *stop.borrow() || budget == 0 {
-                "not_started"
+            let (outcome, evidence) = if *stop.borrow() || budget == 0 {
+                ("not_started", None)
             } else {
                 tokio::select! {
                     biased;
-                    _ = stop.changed() => "stopped",
-                    _ = sleep_until(deadline) => "timeout",
+                    _ = stop.changed() => match self.signal_id.get() {
+                        Some(id) => ("stopped", Some(*id)),
+                        None => ("interrupted", None),
+                    },
+                    _ = sleep_until(deadline) => ("timeout", None),
                     result = self.exchange(&marker, wait_id) => match result {
                         Ok(reason) => reason,
                         Err(err) => {
                             tracing::warn!(%job_id, %wait_id, kind=?err.kind(), "barrier file error");
-                            "io_error"
+                            ("io_error", None)
                         }
                     },
                 }
             };
             let pause_ms = started.elapsed().as_millis() as u64;
+            let evidence = evidence.map_or_else(String::new, |id| format!(" {id}"));
             tracing::info!(%job_id, %wait_id, pid, prepare_ms, pause_ms, outcome, "controlled snapshot");
             if outcome != "released" || *stop.borrow() || Instant::now() >= deadline {
                 // Drop the only prepared value before acknowledging rejection.
@@ -456,7 +493,7 @@ mod rule_job_test_server {
                 } else {
                     outcome
                 };
-                let ack = format!("{marker}{reason} {pause_ms}\n");
+                let ack = format!("{marker}{reason} {pause_ms}{evidence}\n");
                 if !matches!(
                     timeout_at(
                         limit + COMPLETION_RESERVE,
@@ -469,7 +506,7 @@ mod rule_job_test_server {
                 }
                 return Err(Error::Unavailable);
             }
-            let ack = format!("{marker}released {pause_ms}\n");
+            let ack = format!("{marker}released {pause_ms}{evidence}\n");
             timeout_at(deadline, self.publish("ack", wait_id, &ack))
                 .await
                 .map_err(|_| Error::Unavailable)?
@@ -496,40 +533,63 @@ mod rule_job_test_server {
             fs::rename(&temporary, self.directory.join(name)).await
         }
 
-        async fn exchange(&self, line: &str, wait_id: Uuid) -> io::Result<&'static str> {
+        async fn exchange(
+            &self,
+            line: &str,
+            wait_id: Uuid,
+        ) -> io::Result<(&'static str, Option<Uuid>)> {
             let marker = line.as_bytes();
             for name in ["ready", "release", "cancel", "ack"] {
-                if self.matches(name, marker).await?.is_some() {
-                    return Ok("stale_marker");
+                if self.read_marker(name).await?.is_some() {
+                    return Ok(("stale_marker", None));
                 }
             }
             self.publish("ready", wait_id, line).await?;
             loop {
-                if self.matches("ready", marker).await? != Some(true) {
-                    return Ok("invalid_ready");
+                if self.read_marker("ready").await?.as_deref() != Some(marker) {
+                    return Ok(("invalid_ready", None));
                 }
-                let release = self.matches("release", marker).await?;
-                let cancel = self.matches("cancel", marker).await?;
-                match (release, cancel) {
-                    (Some(_), Some(_)) => return Ok("conflicting_markers"),
-                    (_, Some(false)) => return Ok("invalid_cancel"),
-                    (_, Some(true)) => return Ok("cancelled"),
-                    (Some(false), _) => return Ok("invalid_release"),
-                    (Some(true), _) => {
-                        if self.matches("ready", marker).await? != Some(true)
-                            || self.matches("release", marker).await? != Some(true)
-                            || self.matches("cancel", marker).await?.is_some()
-                        {
-                            return Ok("changed_marker");
+                let release = self.read_marker("release").await?;
+                let cancel = self.read_marker("cancel").await?;
+                match (&release, &cancel) {
+                    (Some(_), Some(_)) => return Ok(("conflicting_markers", None)),
+                    (_, Some(contents)) => {
+                        return Ok(match Self::decision(contents, line) {
+                            Some((id, "cancel")) => ("cancelled", Some(id)),
+                            _ => ("invalid_cancel", None),
+                        });
+                    }
+                    (Some(contents), None) => {
+                        let Some((id, action)) = Self::decision(contents, line) else {
+                            return Ok(("invalid_release", None));
+                        };
+                        if action != "release" {
+                            return Ok(("invalid_release", (action == "invalid").then_some(id)));
                         }
-                        return Ok("released");
+                        if self.read_marker("ready").await?.as_deref() != Some(marker)
+                            || self.read_marker("release").await? != release
+                            || self.read_marker("cancel").await?.is_some()
+                        {
+                            return Ok(("changed_marker", None));
+                        }
+                        return Ok(("released", Some(id)));
                     }
                     _ => sleep(POLL_INTERVAL).await,
                 }
             }
         }
 
-        async fn matches(&self, name: &str, marker: &[u8]) -> io::Result<Option<bool>> {
+        fn decision<'a>(contents: &'a [u8], line: &str) -> Option<(Uuid, &'a str)> {
+            let suffix = std::str::from_utf8(contents)
+                .ok()?
+                .strip_prefix(line)?
+                .strip_suffix('\n')?;
+            let (id, action) = suffix.split_once(' ')?;
+            let parsed = Uuid::parse_str(id).ok()?;
+            (parsed.to_string() == id).then_some((parsed, action))
+        }
+
+        async fn read_marker(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
             let file = match marker_read_options()?.open(self.directory.join(name)).await {
                 Ok(file) => file,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -541,17 +601,21 @@ mod rule_job_test_server {
                 use std::os::windows::fs::MetadataExt;
                 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
                 if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Ok(Some(false));
+                    return Ok(Some(Vec::new()));
                 }
             }
-            if !metadata.is_file() || metadata.len() != marker.len() as u64 {
-                return Ok(Some(false));
+            const MAX_MARKER_BYTES: u64 = 320;
+            if !metadata.is_file() || metadata.len() > MAX_MARKER_BYTES {
+                return Ok(Some(Vec::new()));
             }
-            let mut contents = Vec::with_capacity(marker.len() + 1);
-            file.take((marker.len() + 1) as u64)
+            let mut contents = Vec::with_capacity(metadata.len() as usize);
+            file.take(MAX_MARKER_BYTES + 1)
                 .read_to_end(&mut contents)
                 .await?;
-            Ok(Some(contents == marker))
+            if contents.len() as u64 != metadata.len() {
+                contents.clear();
+            }
+            Ok(Some(contents))
         }
     }
 

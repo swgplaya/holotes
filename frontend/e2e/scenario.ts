@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 
-import { constants } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { lstat, open, rename, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import {
+  ruleJobBarrier,
+  uuidPattern,
+  type BarrierDirectory,
+} from "./rule-worker.ts";
 import {
   test as base,
   expect,
@@ -14,13 +15,6 @@ import {
   type Request as PlaywrightRequest,
 } from "@playwright/test";
 
-const uuid = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
-const uuidPattern = new RegExp(`^${uuid}$`);
-const readyPattern = new RegExp(
-  `^(${uuid}) (${uuid}) (${uuid}) ([1-9][0-9]{0,9}) ([0-9]{13}) ([0-9]{1,5}) ([0-9]{1,6}) ([0-9]+) ([0-9]+)\\n$`,
-);
-
-type BarrierDirectory = { directory: string; runId: string };
 type Containers = Record<"server" | "db" | "web", string>;
 type DatabaseHandle = Readonly<
   {
@@ -197,270 +191,6 @@ export function observationWindow() {
         }
       })();
       return drain;
-    },
-  };
-}
-
-export function ruleJobBarrier(
-  { directory, runId }: BarrierDirectory,
-  generation: string,
-) {
-  let ready: { line: string; waitId: string } | undefined;
-  let deadline = 0;
-  let released = false;
-  let releaseSent = false;
-  const reserve = 1000;
-  function phase(name: string, extra: Record<string, unknown> = {}) {
-    console.log(
-      JSON.stringify({
-        kind: "rules_barrier",
-        runId,
-        waitId: ready?.waitId,
-        name,
-        at: Date.now(),
-        remainingMs: Math.floor(deadline - performance.now()),
-        ...extra,
-      }),
-    );
-  }
-  function remaining(name: string) {
-    const ms = Math.floor(deadline - performance.now() - reserve);
-    phase(name);
-    if (ms <= 0) throw new Error("Rule-job budget exhausted before " + name);
-    return ms;
-  }
-  let cancelled = false;
-  let stopped = false;
-  async function marker(name: "ready" | "release" | "cancel" | "ack") {
-    const path = join(directory, name);
-    try {
-      // libuv has no O_NOFOLLOW on Windows. Reject links and require the
-      // opened file to have the identity observed in the private directory.
-      const before =
-        process.platform === "win32"
-          ? await lstat(path, { bigint: true })
-          : undefined;
-      if (before && !before.isFile())
-        throw new Error(`Invalid rule-job ${name} marker path`);
-      const handle = await open(
-        path,
-        constants.O_RDONLY |
-          (constants.O_NOFOLLOW ?? 0) |
-          (constants.O_NONBLOCK ?? 0),
-      );
-      try {
-        const metadata = await handle.stat({ bigint: true });
-        const after = before ? await lstat(path, { bigint: true }) : undefined;
-        if (
-          !metadata.isFile() ||
-          metadata.size < 111n ||
-          metadata.size > 320n ||
-          (before &&
-            (before.ino === 0n ||
-              before.ino !== metadata.ino ||
-              before.dev !== metadata.dev)) ||
-          (after &&
-            (!after.isFile() ||
-              after.ino !== metadata.ino ||
-              after.dev !== metadata.dev))
-        )
-          throw new Error(`Invalid rule-job ${name} marker file`);
-        const bytes = Buffer.alloc(Number(metadata.size) + 1);
-        let length = 0;
-        while (length < bytes.length) {
-          const { bytesRead } = await handle.read(
-            bytes,
-            length,
-            bytes.length - length,
-            length,
-          );
-          if (bytesRead === 0) break;
-          length += bytesRead;
-        }
-        if (length !== Number(metadata.size))
-          throw new Error(`Invalid rule-job ${name} marker length`);
-        return bytes.subarray(0, length).toString("utf8");
-      } finally {
-        await handle.close();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    }
-  }
-  async function requireNoAcknowledgement() {
-    try {
-      await lstat(join(directory, "ack"));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-      throw error;
-    }
-    throw new Error("Premature or unordered worker acknowledgement");
-  }
-  async function publish(name: "release" | "cancel") {
-    if (!ready) throw new Error("Missing validated rule-job ready marker");
-    const temporary = join(directory, `${name}.${ready.waitId}.tmp`);
-    await writeFile(temporary, ready.line, { flag: "wx", mode: 0o600 });
-    if (name === "release") {
-      await requireNoAcknowledgement();
-      if (cancelled || stopped || releaseSent)
-        throw new Error("Rule-job release no longer pending");
-      remaining("publish_release");
-    }
-    await rename(temporary, join(directory, name));
-  }
-  async function acknowledgement(until: number) {
-    while (performance.now() < until) {
-      const ack = await marker("ack");
-      if (ack !== undefined) {
-        if (!ready || !ack.startsWith(ready.line))
-          throw new Error("Unrelated worker acknowledgement");
-        const match = /^([a-z_]{1,32}) ([0-9]{1,6})\n$/.exec(
-          ack.slice(ready.line.length),
-        );
-        if (!match || !match[1])
-          throw new Error("Malformed worker acknowledgement");
-        phase("ack", { reason: match[1], pauseMs: Number(match[2]) });
-        return match[1];
-      }
-      await delay(25);
-    }
-    throw new Error("Missing worker acknowledgement");
-  }
-  return {
-    remaining,
-    phase,
-    directory,
-    async stopAndObserve() {
-      await control("stop-rules-concurrent", generation);
-      stopped = true;
-      return acknowledgement(performance.now() + 1000);
-    },
-    async rejection() {
-      return acknowledgement(deadline + 1500);
-    },
-    get workDeadline() {
-      return deadline - reserve;
-    },
-    async waitReady(jobId: string) {
-      const readyLimit = performance.now() + 100_000;
-      while (performance.now() < readyLimit) {
-        const line = await marker("ready");
-        if (line !== undefined) {
-          const match = readyPattern.exec(line);
-          const waitId = match?.[3];
-          if (
-            !match ||
-            match[0] !== line ||
-            match[1] !== runId ||
-            match[2] !== jobId ||
-            !waitId ||
-            waitId[14] !== "4" ||
-            !/[89ab]/.test(waitId[19] ?? "")
-          )
-            throw new Error(
-              "Rule-job ready marker belongs to a different run, job or wait",
-            );
-          ready = { line, waitId };
-          const pid = Number(match[4]),
-            published = Number(match[5]),
-            budget = Number(match[6]);
-          const observed = performance.now();
-          const poolSize = Number(match[8]);
-          const poolIdle = Number(match[9]);
-          expect(poolSize).toBeGreaterThan(0);
-          expect(poolIdle).toBeLessThanOrEqual(poolSize);
-          const age = Date.now() - published;
-          if (pid > 2147483647 || budget > 10000 || age < 0)
-            throw new Error("Invalid worker clock or PID");
-          deadline = observed + budget - age;
-          phase("ready", {
-            jobId,
-            pid,
-            published,
-            age,
-            budget,
-            prepareMs: Number(match[7]),
-            poolSize,
-            poolIdle,
-          });
-          remaining("validate_ready");
-          expect(await marker("release")).toBeUndefined();
-          expect(await marker("cancel")).toBeUndefined();
-          return pid;
-        }
-        const early = await marker("ack");
-        if (early?.startsWith(runId + " " + jobId + " ")) {
-          const reason = /\n([a-z_]+) \d+\n$/.exec(early)?.[1];
-          throw new Error(
-            "Worker rejected barrier before ready: " +
-              (reason ?? "invalid_ack"),
-          );
-        }
-        await delay(25);
-      }
-      throw new Error(`Timed out waiting for rule-job ready (${jobId})`);
-    },
-    async release() {
-      expect(await marker("ready")).toBe(ready?.line);
-      expect(await marker("release")).toBeUndefined();
-      expect(await marker("cancel")).toBeUndefined();
-      await requireNoAcknowledgement();
-      await publish("release");
-      releaseSent = true;
-      // An ack racing rename cannot be ordered against it. Require an
-      // observed absence after publication before accepting a later ack.
-      await requireNoAcknowledgement();
-      const outcome = await acknowledgement(deadline);
-      if (
-        cancelled ||
-        stopped ||
-        outcome !== "released" ||
-        performance.now() >= deadline
-      )
-        throw new Error("Worker release failed or late: " + outcome);
-      released = true;
-    },
-    async verifyReleased() {
-      expect(released).toBe(true);
-      expect(await marker("ready")).toBe(ready?.line);
-      expect(await marker("release")).toBe(ready?.line);
-      expect(await marker("cancel")).toBeUndefined();
-    },
-    async cancel(deadlineLimit?: number) {
-      if (released || stopped) return;
-      const sendCancel = ready && !cancelled && !releaseSent;
-      cancelled = true;
-      const errors = [];
-      try {
-        if (sendCancel) {
-          phase("cancel");
-          await publish("cancel");
-          const outcome = await acknowledgement(
-            Math.min(
-              deadline + 250,
-              performance.now() + reserve,
-              deadlineLimit ?? Infinity,
-            ),
-          );
-          if (outcome !== "cancelled")
-            throw new Error("Worker cancellation outcome: " + outcome);
-        }
-      } catch (error) {
-        errors.push(error);
-      }
-      try {
-        // Graceful stop waits for shutdown and the worker's guarded failure.
-        // The controller forces termination if graceful shutdown fails.
-        await control("stop-rules-concurrent", generation, deadlineLimit);
-        stopped = true;
-      } catch (error) {
-        errors.push(error);
-      }
-      if (errors.length)
-        throw new AggregateError(errors, "Rule-job cancellation failed");
-    },
-    get diagnosticsSafe() {
-      return released || stopped;
     },
   };
 }
@@ -2385,12 +2115,28 @@ export const test = base.extend<{
         await use(undefined);
         return;
       }
-      const concurrent =
-        hasCase("rules-concurrent") ||
-        info.tags.some((tag) => tag.startsWith("@case-c2-worker-"));
+      const concurrent = hasCase("rules-concurrent");
       const { generation } = scenarioOwner;
-      const deadline = performance.now() + 57_000;
-      const { epoch } = await control("begin", generation, deadline);
+      const start = performance.now();
+      const deadline = start + 57_000;
+      const setupDeadline = start + 60_000;
+      const remaining = (limit = 60_000) => {
+        const timeout = Math.min(
+          limit,
+          Math.floor(setupDeadline - performance.now()),
+        );
+        if (timeout <= 0)
+          throw new Error("Scenario preparation budget exhausted");
+        return timeout;
+      };
+      const prepare = <T>(phase: string, action: () => Promise<T>) =>
+        fixturePhase(scenarioOwner, phase, setupDeadline, async () => {
+          remaining();
+          return action();
+        });
+      const { epoch } = await prepare("begin", () =>
+        control("begin", generation, deadline),
+      );
       if (
         typeof epoch !== "number" ||
         !Number.isSafeInteger(epoch) ||
@@ -2406,7 +2152,7 @@ export const test = base.extend<{
           const opened = await control(
             concurrent
               ? "open-rules-concurrent"
-              : hasCase("clear-classified") || hasCase("c2-insert-columns")
+              : hasCase("clear-classified")
                 ? "open-clear-classified"
                 : "open",
             generation,
@@ -2448,48 +2194,86 @@ export const test = base.extend<{
       if (activeHandle !== undefined)
         throw new Error("A database is already bound to the scenario fixture");
       activeHandle = Object.freeze(handle);
-      scenarioOwner.barrier = barrier && ruleJobBarrier(barrier, generation);
-      const accounts = hasCase("identity-replaced-session")
-        ? ["identity-race-old", "identity-race-new"]
-        : hasCase("identity-two-devices")
-          ? ["identity-sessions"]
-          : hasCase("clear-session-switch-poll")
-            ? ["clear-late-poll"]
-            : [];
-      if (accounts.length) {
-        const context = await browser.newContext({
-          baseURL,
-          ignoreHTTPSErrors: true,
+      scenarioOwner.barrier =
+        barrier &&
+        ruleJobBarrier(barrier, async (limit) => {
+          await control("stop-rules-concurrent", generation, limit);
         });
+      const accounts =
+        hasCase("identity-replaced-session") || hasCase("identity-revoke-stale")
+          ? ["identity-race-old", "identity-race-new"]
+          : hasCase("identity-two-devices") ||
+              hasCase("identity-password-list") ||
+              hasCase("identity-password-stale") ||
+              hasCase("identity-password-current") ||
+              info.tags.some((tag) =>
+                tag.startsWith("@case-identity-rotate-"),
+              ) ||
+              hasCase("identity-revoke-focus") ||
+              hasCase("identity-revoke-current")
+            ? ["identity-sessions"]
+            : hasCase("clear-session-switch-poll")
+              ? ["clear-late-poll"]
+              : [];
+      if (accounts.length) {
+        const context = await prepare("context", () =>
+          browser.newContext({
+            baseURL,
+            ignoreHTTPSErrors: true,
+          }),
+        );
         try {
-          const page = await context.newPage();
-          await page.goto("/");
-          await page.getByLabel("Логин", { exact: true }).fill("e2e-admin");
-          await page
-            .getByLabel("Пароль", { exact: true })
-            .fill(process.env.HOLOTES_E2E_PASSWORD!);
-          await page
-            .getByRole("button", { name: "Войти", exact: true })
-            .click();
-          await expect(page.getByRole("navigation")).toBeVisible();
-          const proof = await (
-            await page.request.get("/api/v1/auth/csrf")
-          ).json();
-          for (const login of accounts) {
-            const response = await page.request.post("/api/v1/users", {
-              headers: { origin: baseURL!, "x-csrf-token": proof.csrf_token },
-              data: {
-                login,
-                role: "administrator",
-                password: process.env.HOLOTES_E2E_PASSWORD,
-              },
+          const page = await prepare("page", () => context.newPage());
+          await prepare("navigation", () =>
+            page.goto("/", { timeout: remaining() }),
+          );
+          await prepare("login", async () => {
+            await page
+              .getByLabel("Логин", { exact: true })
+              .fill("e2e-admin", { timeout: remaining() });
+            await page
+              .getByLabel("Пароль", { exact: true })
+              .fill(process.env.HOLOTES_E2E_PASSWORD!, {
+                timeout: remaining(),
+              });
+            await page
+              .getByRole("button", { name: "Войти", exact: true })
+              .click({ timeout: remaining() });
+            await expect(page.getByRole("navigation")).toBeVisible({
+              timeout: remaining(5000),
             });
-            expect(response.status()).toBe(201);
-          }
+          });
+          const proof = await prepare("csrf", async () =>
+            (
+              await page.request.get("/api/v1/auth/csrf", {
+                timeout: remaining(30000),
+              })
+            ).json(),
+          );
+          await prepare("users", async () => {
+            for (const login of accounts) {
+              const response = await page.request.post("/api/v1/users", {
+                timeout: remaining(30000),
+                headers: { origin: baseURL!, "x-csrf-token": proof.csrf_token },
+                data: {
+                  login,
+                  role: "administrator",
+                  password: process.env.HOLOTES_E2E_PASSWORD,
+                },
+              });
+              expect(response.status()).toBe(201);
+            }
+          });
         } finally {
-          await context.close();
+          await fixturePhase(
+            scenarioOwner,
+            "context-close",
+            setupDeadline,
+            () => context.close(),
+          );
         }
       }
+      remaining();
       scenarioOwner.audit = hasCase("identity-admin");
       await use(scenarioOwner.barrier);
     },

@@ -1,9 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 
+import {
+  remaining,
+  observationFailure,
+  expectCommittedJob,
+  recordScope as readScope,
+} from "./rule-worker.ts";
 import { join } from "node:path";
 import { appendFileSync, readFileSync } from "node:fs";
-import { appendFile, writeFile } from "node:fs/promises";
+import { appendFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { type Page, type APIResponse } from "@playwright/test";
 import {
@@ -75,57 +81,9 @@ function observe(
   ]);
 }
 
-function remaining(deadline: number) {
-  const ms = Math.floor(deadline - performance.now());
-  if (ms <= 0) throw new Error("Observation window elapsed");
-  return ms;
-}
-
 // Keep the request's own default cap even at the start of a long poll.
 function pollRequest(deadline: number) {
   return Math.min(30_000, remaining(deadline));
-}
-
-function observationFailure(
-  deadline: number,
-  status: unknown,
-  error: unknown,
-): never {
-  console.log(
-    JSON.stringify({
-      kind: "job_observation_failed",
-      windowElapsed: performance.now() >= deadline,
-      lastObservedStatus:
-        typeof status === "string" &&
-        /^(queued|running|failed|succeeded)$/.test(status)
-          ? status
-          : null,
-    }),
-  );
-  throw error;
-}
-
-async function expectCommittedJob(
-  db: ReturnType<typeof scenarioDatabase>,
-  id: string,
-  deadline: number,
-) {
-  if (!/^[a-f0-9-]{36}$/.test(id)) throw new Error("Invalid job ID");
-  let status: string | undefined;
-  await expect
-    .poll(
-      async () => {
-        status = await executeScenarioSql(
-          db,
-          `SELECT status FROM holotes.background_jobs WHERE id='${id}'`,
-          deadline,
-        );
-        return status;
-      },
-      { timeout: remaining(deadline) },
-    )
-    .toBe("succeeded")
-    .catch((error) => observationFailure(deadline, status, error));
 }
 
 const statement = fileURLToPath(
@@ -955,56 +913,8 @@ test("statement, financial totals, RBAC and batch removal @case-banking-statemen
   await logout(page);
 });
 
-// Only per-table digests leave the disposable database. Each row, including
-// duplicate rows, contributes a fixed-width digest in deterministic order.
-async function recordScope(phase: string) {
-  const sources = [
-    "e2e_file_fingerprints",
-    "classification_rule_applications",
-    "classification_rules",
-    "categories",
-    "bank_transactions",
-    "import_batches",
-    "import_batch_operations",
-    "classifications",
-    "bank_import_revision",
-    "classification_job_candidates",
-    "command_receipts",
-    "audit_events",
-  ];
-  const historyFilter: Record<string, string> = {
-    command_receipts: "WHERE operation <> 'clear_bank'",
-    audit_events: "WHERE action='bank_import_confirmed'",
-  };
-  const fields = sources.map(
-    (table) => `'${table}',(SELECT json_build_object('rows',count(*)::text,
-    'digest',encode(sha256(convert_to(coalesce(string_agg(h,'' ORDER BY h COLLATE "C"),''),'UTF8')),'hex'))
-    FROM (SELECT encode(sha256(convert_to(to_jsonb(t)::text,'UTF8')),'hex') h FROM holotes.${table} t ${historyFilter[table] ?? ""}) d)`,
-  );
-  const started = performance.now();
-  const scope = await executeScenarioSql(
-    scenarioDatabase(),
-    `SELECT json_build_object(${fields.join(",")},
-    'money',(SELECT json_agg(x ORDER BY currency_code) FROM
-      (SELECT currency_code,sum(signed_amount_minor)::text AS minor,count(*)::text AS rows
-       FROM holotes.bank_transactions GROUP BY currency_code) x),
-    'rules_audit',(SELECT count(*) FROM holotes.audit_events WHERE action='rules_applied'))`,
-  );
-  console.log(
-    JSON.stringify({
-      kind: "scope_observation",
-      phase,
-      observerMs: performance.now() - started,
-      scope: JSON.parse(scope),
-    }),
-  );
-  return JSON.parse(scope) as Record<
-    string,
-    { rows: string; digest: string }
-  > & {
-    money: unknown;
-    rules_audit: number;
-  };
+function recordScope(phase: string) {
+  return readScope(executeScenarioSql.bind(null, scenarioDatabase()), phase);
 }
 
 function expectRub(money: unknown, rows: number) {
@@ -1700,122 +1610,6 @@ test("standard import performance baseline @case-import-performance-standard @ph
     await logout(page);
   }
 });
-
-for (const fault of [
-  "cancel",
-  "stop",
-  "timeout",
-  "invalid-release",
-  "release-stop",
-] as const) {
-  test(`controlled first attempt ${fault} @case-c2-worker-${fault} @phase-functional`, async ({
-    page,
-    scenario: barrier,
-  }) => {
-    test.setTimeout(180_000);
-    const bodyDeadline = performance.now() + test.info().timeout;
-    if (!barrier) throw new Error("Missing controlled worker");
-    await login(page, "e2e-admin");
-    const profile = await workloadJson(page, "/api/v1/profile");
-    const headers = {
-      origin: new URL(page.url()).origin,
-      "x-csrf-token": (await workloadJson(page, "/api/v1/auth/csrf"))
-        .csrf_token,
-      "x-expected-user-id": profile.id,
-      "x-expected-session-id": profile.current_session_id,
-    };
-    const preview = await page.request.post("/api/v1/imports/previews", {
-      headers: {
-        ...headers,
-        "content-type": "application/octet-stream",
-        "x-filename": "worker.csv",
-      },
-      data: Buffer.from(
-        "Номер счёта;Дебет/Кредит;Дата проведения;Сумма в валюте счёта;Валюта счёта;Описание операции\n1;Кредит;01.08.2024;1;643;worker\n",
-      ),
-    });
-    expect(preview.status()).toBe(201);
-    const imported = await page.request.post(
-      `/api/v1/imports/previews/${(await preview.json()).id}/confirm`,
-      {
-        headers: { ...headers, "idempotency-key": crypto.randomUUID() },
-      },
-    );
-    expect(imported.status()).toBe(200);
-    const before = await recordScope("controlled-before");
-    const response = await page.request.post("/api/v1/rules/apply", {
-      headers: { ...headers, "idempotency-key": crypto.randomUUID() },
-      data: {},
-    });
-    expect(response.status()).toBe(202);
-    const { id } = await response.json();
-    expect(id).toMatch(/^[a-f0-9-]{36}$/);
-    const pid = await barrier.waitReady(id);
-    const db = scenarioDatabase();
-    expect(
-      await executeScenarioSql(
-        db,
-        `SELECT state,xact_start IS NULL,
-      NOT EXISTS(SELECT FROM pg_locks WHERE pid=${pid})
-      FROM pg_stat_activity WHERE datname=current_database() AND usename='holotes_runtime'
-        AND pid=${pid}`,
-        barrier.workDeadline,
-      ),
-    ).toBe("idle|t|t");
-    if (fault === "release-stop") {
-      await barrier.release();
-      await barrier.verifyReleased();
-      // Ack is a decision, not a commit. Establish the order with an independent reader.
-      const commitDeadline = Math.min(bodyDeadline, performance.now() + 30000);
-      await expectCommittedJob(db, id, commitDeadline);
-      expect(await barrier.stopAndObserve()).toBe("released");
-      expect(
-        await executeScenarioSql(
-          db,
-          `SELECT attempts,lease_token IS NULL,lease_until IS NULL,
-        result=jsonb_build_object('checked',1,'matched',0,'unmatched',1,'skipped_deleted',0,'skipped_changed',0),
-        (SELECT count(*) FROM holotes.audit_events WHERE action='rules_applied' AND actor_id=j.actor_id),
-        (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename='holotes_runtime')
-        FROM holotes.background_jobs j WHERE id='${id}' AND status='succeeded'`,
-        ),
-      ).toBe("1|t|t|t|1|0");
-      const after = await recordScope("controlled-committed");
-      expect(after.classification_job_candidates?.rows).toBe("1");
-      expect(after).toEqual({
-        ...before,
-        rules_audit: 1,
-        classification_job_candidates: after.classification_job_candidates,
-      });
-      return;
-    }
-    if (fault === "cancel") await barrier.cancel();
-    else {
-      if (fault === "invalid-release")
-        await writeFile(join(barrier.directory, "release"), "invalid\n", {
-          flag: "wx",
-          mode: 0o600,
-        });
-      const expected = fault === "stop" ? "stopped" : fault.replace("-", "_");
-      if (fault !== "stop") expect(await barrier.rejection()).toBe(expected);
-      expect(await barrier.stopAndObserve()).toBe(expected);
-    }
-    expect(
-      await executeScenarioSql(
-        db,
-        `SELECT status,attempts,lease_token IS NULL,lease_until IS NULL,
-      snapshot_at IS NOT NULL,result IS NULL,finished_at IS NULL,
-      (SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND usename='holotes_runtime')
-      FROM holotes.background_jobs WHERE id='${id}'`,
-      ),
-    ).toBe("queued|1|t|t|t|t|t|0");
-    const after = await recordScope("controlled-stopped");
-    expect(after.classification_job_candidates?.rows).toBe("1");
-    expect(after).toEqual({
-      ...before,
-      classification_job_candidates: after.classification_job_candidates,
-    });
-  });
-}
 
 for (const scenario of ["boundary", "concurrent", "capacity"] as const) {
   test(`release rule measurements: ${scenario} @case-rules-${scenario} @phase-rules`, async ({
@@ -2750,7 +2544,11 @@ for (const scenario of [
           bodyDeadline,
           performance.now() + 100_000,
         );
-        await expectCommittedJob(database, job, applyDeadline);
+        await expectCommittedJob(
+          executeScenarioSql.bind(null, database),
+          job,
+          applyDeadline,
+        );
         expect(
           await sql(`SELECT count(*) FROM holotes.classification_rule_applications h
           JOIN holotes.bank_transactions t ON t.id=h.transaction_id

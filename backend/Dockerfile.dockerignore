@@ -140,12 +140,22 @@ backend/crates/server/tests/support/*
 !frontend/e2e/banking.spec.ts
 !frontend/e2e/clear-jobs.spec.ts
 !frontend/e2e/identity.spec.ts
+!frontend/e2e/job-stories.ts
+!frontend/e2e/jobs.spec.ts
+!frontend/e2e/rules-client.spec.ts
 !frontend/e2e/rules-jobs.spec.ts
+!frontend/e2e/rule-worker.ts
 !frontend/e2e/scenario.ts
 !frontend/eslint.config.js
 !frontend/index.html
 !frontend/package-lock.json
 !frontend/package.json
+!frontend/pilot/
+frontend/pilot/*
+!frontend/pilot/checks.mjs
+!frontend/pilot/checks.test.mjs
+!frontend/pilot/effect.sql
+!frontend/pilot/seed.sql
 !frontend/playwright.config.ts
 !frontend/public/fonts/InterVariable.woff2
 !frontend/public/fonts/LICENSE.txt
@@ -154,7 +164,6 @@ backend/crates/server/tests/support/*
 !frontend/scripts/e2e-baseline.mjs
 !frontend/scripts/e2e-baseline.test.mjs
 !frontend/scripts/e2e-budget6-financial.test.mjs
-!frontend/scripts/e2e-budget6-verdict.test.mjs
 !frontend/scripts/e2e-budget6-idempotency.test.mjs
 !frontend/scripts/e2e-budget6-mixed.test.mjs
 !frontend/scripts/e2e-budget6-discovery.test.mjs
@@ -168,6 +177,7 @@ backend/crates/server/tests/support/*
 !frontend/scripts/e2e-plan.mjs
 !frontend/scripts/e2e-platform.mjs
 !frontend/scripts/e2e-postgres.mjs
+!frontend/scripts/e2e-infrastructure.mjs
 !frontend/scripts/e2e-control.mjs
 !frontend/scripts/e2e-browser-cli.mjs
 !frontend/scripts/e2e-browser-linux.sh
@@ -181,6 +191,7 @@ backend/crates/server/tests/support/*
 !frontend/scripts/e2e-sql-engine.mjs
 !frontend/scripts/e2e-x100.mjs
 !frontend/scripts/e2e.mjs
+!frontend/scripts/jobs.mjs
 !frontend/scripts/locales.mjs
 !frontend/scripts/verify-browser-tls.sh
 !frontend/src/api.ts

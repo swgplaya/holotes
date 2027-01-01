@@ -89,22 +89,34 @@ export default class AcceptanceReporter {
           reads: data.requests.length,
         });
     }
-    if (
-      fixture &&
-      (!["passed", "failed"].includes(data.state) ||
-        !["open", "close", "stop", "audit", "cancel", "contexts"].includes(
-          data.phase,
-        ))
-    )
-      this.collectionFailed = true;
-    if (
-      fixture &&
-      ["open", "close", "stop", "audit", "cancel", "contexts"].includes(
-        data.phase,
-      )
-    )
+    if (fixture) {
+      if (
+        !["passed", "failed"].includes(data.state) ||
+        ![
+          "begin",
+          "open",
+          "context",
+          "page",
+          "navigation",
+          "login",
+          "csrf",
+          "users",
+          "context-close",
+          "close",
+          "stop",
+          "audit",
+          "cancel",
+          "contexts",
+        ].includes(data.phase)
+      ) {
+        this.collectionFailed = true;
+        return;
+      }
       this.record(test, result, {
         operation: "fixture-" + data.phase,
+        remainingMs: Number.isSafeInteger(data.remainingMs)
+          ? data.remainingMs
+          : undefined,
         generation: /^[a-f0-9-]{36}$/.test(data.generation)
           ? data.generation
           : undefined,
@@ -112,6 +124,7 @@ export default class AcceptanceReporter {
           typeof data.durationMs === "number" ? data.durationMs : null,
         outcome: data.state === "passed" ? "passed" : "error",
       });
+    }
     if (data.kind === "observer_result")
       this.record(test, result, {
         operation: "observerDrain",
@@ -211,14 +224,14 @@ export default class AcceptanceReporter {
         };
         if (this.failureEvents.length < 32) this.failureEvents.push(event);
         else this.markSidecarTruncated();
-        this.appendSidecar({
-          event: "end",
-          phase: entry.phase,
-          sequence,
-          ...attempt,
-          id: entry.id,
-        });
       }
+      this.appendSidecar({
+        event: "end",
+        phase: entry.phase,
+        sequence,
+        ...attempt,
+        id: entry.id,
+      });
     }
     if (
       !process.env.HOLOTES_E2E_X1_EVENTS ||
@@ -334,6 +347,9 @@ export default class AcceptanceReporter {
     const tests = (this.tests ?? []).map(({ id, phase, test }) => ({
       id,
       phase,
+      ...(test.location?.file?.split(/[\\/]/).pop() === "jobs.spec.ts"
+        ? { jobStory: true }
+        : {}),
       attempts: (
         this.tests.find((entry) => entry.test === test)?.attempts ?? []
       ).map(({ status, executed, retry, durationMs, failure }) => ({
