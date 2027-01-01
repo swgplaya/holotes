@@ -289,3 +289,37 @@ export function selectScenarios(plan, inventory) {
     throw new Error("Missing Playwright prerequisites");
   return { requested, prerequisites, phases };
 }
+
+/** @param {string[]} argv @param {NodeJS.ProcessEnv} env */
+export function diagnosticPlan(argv, env) {
+  const index = argv.indexOf("--diagnostic-x1");
+  if (index < 0) throw new Error("Missing diagnostic x1 flag");
+  const plan = launchPlan(
+    argv.filter((_, i) => i !== index),
+    env,
+  );
+  const host = childEnvironment(env);
+  if (
+    plan.mode === "upgrade" ||
+    plan.bank === "heavy" ||
+    plan.preflight ||
+    plan.prepare ||
+    plan.verifyArtifact ||
+    plan.certificatesOnly ||
+    host.CI ||
+    host.GITHUB_ACTIONS
+  )
+    throw new Error("Diagnostic x1 requires a local standard scenario run");
+  return plan;
+}
+
+/** @param {ReturnType<typeof diagnosticPlan>} plan
+ * @param {Array<{id:string,phase:string}>} inventory
+ * @param {{baseline: string[], temporal: string[]}} classification */
+export function diagnosticSelection(plan, inventory, classification) {
+  const selection = selectScenarios(
+    plan,
+    inventory.filter(({ id }) => classification.baseline.includes(id)),
+  );
+  return { classification, selection };
+}

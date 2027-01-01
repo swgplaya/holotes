@@ -15,6 +15,26 @@ import { clientRuleDiagnosticIds } from "./e2e-baseline.mjs";
 
 const frontend = fileURLToPath(new URL("../", import.meta.url));
 
+test("declared scenario inventory rejects missing, duplicate, foreign and moved IDs", () => {
+  const expected = Object.entries(scenarios).map(([id, { phase }]) => ({
+    id,
+    phase,
+  }));
+  assert.throws(() => classify([]), /Incomplete diagnostic discovery/);
+  assert.throws(
+    () => classify(expected.slice(1)),
+    /Incomplete diagnostic discovery/,
+  );
+  const [first, ...rest] = expected;
+  for (const changed of [
+    [...expected, first],
+    [...expected, { id: "foreign-case", phase: "clear" }],
+    [{ ...first, id: "foreign-case" }, ...rest],
+    [{ ...first, phase: "functional" }, ...rest],
+  ])
+    assert.throws(() => classify(changed), /Unknown, duplicate or moved/);
+});
+
 test("browser and direct discovery are disjoint, complete and phase-correct", async () => {
   const directory = await mkdtemp(join(tmpdir(), "holotes-budget6-discovery-"));
   try {
@@ -82,8 +102,8 @@ test("browser and direct discovery are disjoint, complete and phase-correct", as
       launchPlan(["--phase=functional"], {}),
       inventory,
     );
-    const extended = selectionFor(launchPlan([], {}), inventory).selection
-      .requested;
+    const extended = selectionFor(launchPlan([], {}), inventory, classified)
+      .selection.requested;
     const baselineRules = [
       "jobs-unavailable-locks",
       "jobs-unavailable-storage",
@@ -159,12 +179,7 @@ test("browser and direct discovery are disjoint, complete and phase-correct", as
       );
       assert.deepEqual(single.phases.functional, [id]);
       assert.deepEqual(single.prerequisites, ["setup", "auth-prep"]);
-      assert.ok(
-        !selectionFor(
-          launchPlan([], {}),
-          inventory,
-        ).selection.requested.includes(id),
-      );
+      assert.ok(!extended.includes(id));
       for (const args of [[], ["--phase=functional"], ["--group=functional"]])
         assert.ok(
           selectScenarios(launchPlan(args, {}), inventory).requested.includes(

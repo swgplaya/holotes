@@ -27,6 +27,7 @@ function add(owner, source, parent, expiry, entries) {
   }
 }
 const runner = "frontend/scripts/e2e.mjs";
+const control = "frontend/scripts/e2e-control.mjs";
 const spec = "frontend/e2e/banking.spec.ts";
 const fixture = "frontend/e2e/scenario.ts";
 const config = "backend/crates/server/src/config.rs";
@@ -102,10 +103,10 @@ add("fixture", fixture, "fixture", "fail lifecycle", [
   ["open", 57000, "begin"],
   ["stop", 37000, "stop"],
 ]);
-add("runner", runner, "open", "reject open", [
+add("runner", control, "open", "reject open", [
   ["controlOpen", 55000, "control"],
 ]);
-add("runner", runner, "stop", "fail close", [
+add("runner", control, "stop", "fail close", [
   ["controlStop", 35000, "control"],
 ]);
 add("fixture", fixture, "caller", "interrupt helper", [
@@ -356,7 +357,9 @@ group(
 // Outside Playwright discovery. This runner cannot certify these contracts.
 export const externalTemporal = {
   session_job_contract: ["idle", "absolute", "revocation", "touch"],
-  postgres_foundation: ["CSRF", "rate limit", "preview", "readiness"],
+  postgres_foundation: ["readiness"],
+  postgres_identity: ["CSRF", "rate limit"],
+  postgres_banking: ["preview"],
   bootstrap_timeout_contract: ["SQL timeout"],
   bulk_rollback: ["lock", "rollback"],
   canceled_wait_does_not_release_running_import_slot: ["permit"],
@@ -509,7 +512,10 @@ export async function verifyBudgets() {
       "DEFAULT_PLAYWRIGHT_LAUNCH_TIMEOUT = 3 * 60 * 1e3;",
     ],
     [pw + "/types/test.d.ts", "defaults to 5000ms."],
-    [runner, 'expected.length * (phase === "functional" ? 300 : 600) + 30'],
+    [
+      "frontend/scripts/e2e-reporter.mjs",
+      'expected.length * (phase === "functional" ? 300 : 600) + 30',
+    ],
   ])
     if (!(await source(path)).includes(needle))
       throw new Error("Implicit or phase budget drift: " + path);

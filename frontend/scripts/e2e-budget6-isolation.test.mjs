@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { launchPlan } from "./e2e-plan.mjs";
-import { scenarios } from "./e2e-budgets.mjs";
+import { classify, scenarios } from "./e2e-budgets.mjs";
 import { incomplete, profile, selectionFor } from "./e2e-x100.mjs";
 
 const inventory = Object.entries(scenarios).map(([id, value]) => ({
@@ -51,6 +51,7 @@ test("import ×100 selection contains only its baseline case and prerequisites",
   const { classification, selection } = selectionFor(
     launchPlan(["--phase=import"], {}),
     inventory,
+    classify(inventory),
   );
   assert.ok(classification.baseline.includes("import-performance-standard"));
   assert.ok(!classification.baseline.includes("import-measurements"));

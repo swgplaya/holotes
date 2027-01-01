@@ -8,14 +8,14 @@ const limit = 1024 * 1024;
 const api = "/v1.47";
 const compose = "com.docker.compose.";
 
-function socketFor(endpoint) {
-  if (process.platform === "win32") {
+export function socketFor(endpoint, platform = process.platform) {
+  if (platform === "win32") {
     const pipe =
       /^npipe:\/\/\/\/\.\/pipe\/(dockerDesktopLinuxEngine|docker_engine)$/.exec(
         endpoint,
       );
     if (pipe) return "\\\\.\\pipe\\" + pipe[1];
-  } else if (process.platform === "linux") {
+  } else if (platform === "linux") {
     const path = /^unix:\/\/(\/(?:[^/\s\0]+\/)*[^/\s\0]+\.sock)$/.exec(
       endpoint,
     )?.[1];
@@ -46,7 +46,7 @@ function compareVersion(value) {
 
 // Keep stderr separate and discard its contents. Bound cumulative lengths
 // before accepting any payload, even when the header spans several reads.
-function multiplexed() {
+export function multiplexed() {
   const header = Buffer.alloc(8);
   const sizes = [0, 0, 0];
   let used = 0,
@@ -98,7 +98,7 @@ function checkBudget({ signal, deadline }) {
 
 // A ClientRequest closes at upgrade. Only the IPC socket's close event
 // accounts for the entire transfer, including cancellation after hijack.
-function exchange(socketPath, budget, path, body, beforeStart) {
+function exchange(socketPath, budget, path, body, beforeStart, request) {
   const payload = body && Buffer.from(JSON.stringify(body));
   const frames = beforeStart && multiplexed();
   const headers = payload
@@ -264,7 +264,12 @@ function verifyServer(server, handle, origin, stopped) {
   fullId(networks[handle.runId + "_web"]?.NetworkID);
 }
 
-export async function prepareSqlEngine(engine, parent, diagnostic) {
+export async function prepareSqlEngine(
+  engine,
+  parent,
+  diagnostic,
+  connect = request,
+) {
   const socketPath = socketFor(engine.endpoint);
   function session(owner, budget) {
     async function call(phase, path, body, beforeStart) {
@@ -280,6 +285,7 @@ export async function prepareSqlEngine(engine, parent, diagnostic) {
           path,
           body,
           beforeStart,
+          connect,
         );
         checkBudget({ signal: budget.signal, deadline });
         state = "passed";

@@ -82,6 +82,7 @@ backend/infra/compose.tls-test.yaml
 backend/infra/test-compose.ps1
 backend/infra/compose.test-port.yaml
 backend/infra/test-postgres.ps1
+backend/infra/postgres-test-plan.ps1
 backend/openapi/banking.v1.json
 backend/openapi/classification.v1.json
 backend/openapi/rules.v1.json
@@ -93,6 +94,7 @@ frontend/.prettierignore
 frontend/Caddyfile
 frontend/Dockerfile
 frontend/Dockerfile.dockerignore
+frontend/e2e/banking-evidence.ts
 frontend/e2e/banking.spec.ts
 frontend/e2e/clear-jobs.spec.ts
 frontend/e2e/identity.spec.ts
@@ -100,6 +102,7 @@ frontend/e2e/job-stories.ts
 frontend/e2e/jobs.spec.ts
 frontend/e2e/rules-client.spec.ts
 frontend/e2e/rules-jobs.spec.ts
+frontend/e2e/rules.spec.ts
 frontend/e2e/rule-worker.ts
 frontend/e2e/scenario.ts
 frontend/eslint.config.js
@@ -113,7 +116,10 @@ frontend/pilot/seed.sql
 frontend/playwright.config.ts
 frontend/public/fonts/InterVariable.woff2
 frontend/public/fonts/LICENSE.txt
+frontend/scripts/ci-integration.mjs
+frontend/scripts/ci-node-tests.mjs
 frontend/scripts/corresponding-source.mjs
+frontend/scripts/corresponding-source.test.mjs
 frontend/scripts/e2e-artifacts.mjs
 frontend/scripts/e2e-baseline.mjs
 frontend/scripts/e2e-baseline.test.mjs
@@ -126,7 +132,6 @@ frontend/scripts/e2e-budget6-isolation.test.mjs
 frontend/scripts/e2e-budget6-postgres.test.mjs
 frontend/scripts/e2e-budget6-watchdog.test.mjs
 frontend/scripts/e2e-budget6-report.test.mjs
-frontend/scripts/e2e-test-declarations.mjs
 frontend/scripts/e2e-budgets.mjs
 frontend/scripts/e2e-plan.mjs
 frontend/scripts/e2e-platform.mjs
@@ -136,6 +141,7 @@ frontend/scripts/e2e-control.mjs
 frontend/scripts/e2e-browser-cli.mjs
 frontend/scripts/e2e-browser-linux.sh
 frontend/scripts/e2e-diagnostics.mjs
+frontend/scripts/e2e-diagnostics.test.mjs
 frontend/scripts/e2e-ownership.mjs
 frontend/scripts/e2e-process-cli.mjs
 frontend/scripts/e2e-process-win.ps1
@@ -146,6 +152,7 @@ frontend/scripts/e2e-sql-engine.mjs
 frontend/scripts/e2e-x100.mjs
 frontend/scripts/e2e.mjs
 frontend/scripts/jobs.mjs
+frontend/scripts/import-size-caddy.mjs
 frontend/scripts/locales.mjs
 frontend/scripts/verify-browser-tls.sh
 frontend/src/api.ts

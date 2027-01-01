@@ -16,16 +16,19 @@ const immutable = `sha256:${"a".repeat(64)}`;
 test("D2-R04 migration cannot start with a live server or a remaining client", async () => {
   // Load only the two checked-in function definitions. No runner top-level code.
   const script = String.raw`
+    Set-StrictMode -Version Latest
     $ErrorActionPreference='Stop'
     $tokens=$null
     $errors=$null
     $ast=[System.Management.Automation.Language.Parser]::ParseFile($env:RUNNER_UNDER_TEST,[ref]$tokens,[ref]$errors)
     if ($errors.Count) { throw 'Parser error' }
-    foreach ($name in 'Assert','Invoke-Migration') {
+    foreach ($name in 'Assert','Set-CiPhase','Invoke-Migration') {
       $fn=$ast.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $_.Name -eq $name }
       if (@($fn).Count -ne 1) { throw 'Missing runner function' }
       . ([scriptblock]::Create($fn.Extent.Text))
     }
+    $runtimeId='synthetic-runtime'
+    $project='holotes-check-synthetic'
     function Assert-PinnedEngine {}
     function Compose($Arguments,$Ms) { if ($Arguments -notcontains '--no-start') { throw 'Unexpected start' } }
     function Owned-Container { 'fixture' }
@@ -89,6 +92,22 @@ test(
       [
         ["-VerifyImage", "latest"],
         /Prebuilt artifacts require a prepared immutable image ID/,
+      ],
+      [
+        ["-VerifyImage", immutable, "-BulkCase", "Contract"],
+        /BulkCase requires OnlyRustPostgres/,
+      ],
+      [
+        [
+          "-VerifyImage",
+          immutable,
+          "-OnlyRustPostgres",
+          "-BulkCase",
+          "Contract",
+          "-TimeZoneCase",
+          "Fresh",
+        ],
+        /BulkCase requires OnlyRustPostgres and cannot be combined with/,
       ],
       [
         ["-BackendImage", immutable, "-Rebuild"],

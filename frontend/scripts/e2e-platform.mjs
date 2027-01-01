@@ -16,6 +16,8 @@ import {
   statfs,
   writeFile,
 } from "node:fs/promises";
+import { setTimeout as delay } from "node:timers/promises";
+import { trustedHealth } from "./e2e-postgres.mjs";
 import { isAbsolute, join } from "node:path";
 import { childEnvironment } from "./e2e-plan.mjs";
 import { capture, prepareLauncher, stage } from "./e2e-process.mjs";
@@ -252,6 +254,7 @@ export async function assertEngine(
   options,
   budget,
   followUpMs,
+  readIdentity = capture,
 ) {
   let cap = 4000;
   if (followUpMs !== undefined) {
@@ -263,7 +266,7 @@ export async function assertEngine(
     // Keep the reservation absolute even if dispatch is delayed.
     budget = { ...budget, deadline };
   }
-  const id = await capture(
+  const id = await readIdentity(
     docker,
     ["--host", engine.endpoint, "info", "--format", "{{.ID}}"],
     options,
@@ -530,4 +533,211 @@ export function assertComposeContract(model, env, expected, override) {
     loopback: true,
     ruleJobOverride: Boolean(override),
   };
+}
+
+export async function waitReady(
+  database,
+  image,
+  budget,
+  owner,
+  {
+    diagnostic,
+    currentBinding,
+    resolveWebPort,
+    backendIdentity,
+    engineCommand,
+    readLog,
+    boundedSql,
+    verifyBaseline,
+    linux = process.platform === "linux",
+    health = trustedHealth,
+    networkReadiness = serverNetworkReadiness,
+    pause = delay,
+  },
+) {
+  budget = { ...budget, infrastructure: true };
+  let first;
+  let expected = owner?.server;
+  let binding;
+  let peers;
+  let pending = false;
+  const checkBinding = async ({ address, networks }) => {
+    const ca = await engineCommand(
+      stage(3500, budget),
+      [
+        "exec",
+        currentBinding().web,
+        "cat",
+        "/data/caddy/pki/authorities/local/root.crt",
+      ],
+      "read CA from owned web container",
+    );
+    const { engine, web, db, origin } = currentBinding();
+    const current = [engine, web, db, origin, address, ca, networks?.join(" ")];
+    binding ??= current;
+    if (!ca || current.some((value, i) => value !== binding[i]))
+      throw new Error("Readiness binding changed");
+    return ca;
+  };
+  const networkReady = async ({ container, networks }) => {
+    const observed = await networkReadiness(
+      container,
+      networks,
+      budget,
+      engineCommand,
+    );
+    peers ??= observed.peers;
+    if (peers !== observed.peers)
+      throw new Error("Server network peers changed during readiness");
+    pending = !observed.ready;
+    return observed.ready;
+  };
+  const started = Date.now();
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    if (attempt && !budget.signal.aborted)
+      await pause(500, undefined, { signal: budget.signal }).catch(() => {});
+    if (budget.signal.aborted) break;
+    const retry = (reason, requestId) => {
+      first ??= new Error("HTTPS readiness: " + reason);
+      (diagnostic.readinessRetries ??= []).push({
+        correlation: budget.trace?.correlation,
+        epoch: owner?.epoch,
+        requestId,
+        attempt: attempt + 1,
+        reason,
+        elapsedMs: Date.now() - started,
+      });
+    };
+    try {
+      await resolveWebPort(budget);
+      const backend = await backendIdentity(
+        database,
+        image,
+        budget,
+        false,
+        linux,
+      );
+      const { container, address } = backend;
+      expected ??= container;
+      if (expected !== container)
+        throw new Error("Backend changed during scenario readiness");
+      if (owner) owner.server ??= container;
+      const ca = await checkBinding(backend);
+      if (linux && !(await networkReady(backend))) continue;
+      let readiness;
+      try {
+        readiness = await health(
+          `${currentBinding().origin}/health/ready`,
+          ca,
+          budget.signal,
+        );
+      } catch (error) {
+        if (
+          budget.signal.aborted ||
+          !["ECONNREFUSED", "ECONNRESET", "ETIMEDOUT"].includes(error.code)
+        )
+          throw error;
+        retry(error.code);
+        continue;
+      }
+      if (readiness.status === 200) {
+        let payload;
+        try {
+          payload = JSON.parse(readiness.body);
+        } catch {
+          throw new Error("Invalid readiness JSON");
+        }
+        if (payload?.status !== "ready" || Object.keys(payload).length !== 1)
+          throw new Error("Invalid readiness payload");
+      }
+      const temporary =
+        readiness.status === 503 &&
+        readiness.body === '{"code":"database_unavailable"}';
+      if (
+        (readiness.status !== 200 && !temporary) ||
+        !/^[a-f0-9]{32}$/.test(readiness.requestId ?? "")
+      )
+        throw new Error(
+          `HTTPS readiness returned HTTP ${readiness.status} without a valid readiness proof`,
+        );
+      let matches = false;
+      for (let read = 0; read < 3 && !matches; read++) {
+        if (read) await pause(100, undefined, { signal: budget.signal });
+        const event = await readLog(container, budget);
+        matches = `${event.stdout}\n${event.stderr}`
+          .split(/\r?\n/)
+          .some((line) => {
+            try {
+              const log = JSON.parse(line);
+              return (
+                log.fields?.message === "http response" &&
+                log.fields.status === readiness.status &&
+                (log.span?.request_id === readiness.requestId ||
+                  log.spans?.some(
+                    (span) => span.request_id === readiness.requestId,
+                  ))
+              );
+            } catch {
+              return false;
+            }
+          });
+      }
+      if (!matches)
+        throw new Error(
+          "HTTPS response has no matching event in the owned backend",
+        );
+      if (temporary) {
+        retry("database_unavailable", readiness.requestId);
+      } else {
+        const connection = await boundedSql(
+          budget,
+          "postgres",
+          `SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname='${database}'
+              AND usename='holotes_runtime' AND backend_type='client backend'
+              AND client_addr='${address}'::inet)`,
+        );
+        const confirmed = await backendIdentity(
+          database,
+          image,
+          budget,
+          false,
+          linux,
+        );
+        await resolveWebPort(budget);
+        if (
+          connection !== "t" ||
+          confirmed.container !== container ||
+          confirmed.address !== address
+        )
+          throw new Error(
+            "Backend changed or has no matching PostgreSQL connection",
+          );
+        if (linux) {
+          await checkBinding(confirmed);
+          if (!(await networkReady(confirmed)))
+            throw new Error(
+              "Server network interfaces lost readiness before admission",
+            );
+        }
+        if (diagnostic.baselineX100) await verifyBaseline(budget, container);
+        (diagnostic.readiness ??= []).push({
+          database,
+          image,
+          container,
+          ...currentBinding(),
+          requestId: readiness.requestId,
+        });
+        return container;
+      }
+    } catch (error) {
+      if (!first) throw error;
+      throw new AggregateError([first, error], "Stand readiness failed");
+    }
+  }
+  throw new Error(
+    pending
+      ? "Server network interfaces did not become ready"
+      : "The disposable HTTPS stand is not ready",
+    { cause: first },
+  );
 }

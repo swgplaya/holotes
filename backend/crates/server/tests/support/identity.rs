@@ -8,7 +8,7 @@ use axum::{
 };
 use holotes_application::identity::{Error, ExpectedSession, SessionPolicy};
 use holotes_postgres::{Pool, PostgresReadiness, identity::IdentityStore};
-use holotes_server::{config::HttpConfig, identity::Identity, password::Passwords, product_router};
+use holotes_server::{identity::Identity, password::Passwords, product_router};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -1158,13 +1158,8 @@ async fn bootstrap_failures(store: &IdentityStore, observer: &Pool, hash: &str) 
     assert_empty(observer).await;
 }
 
-pub async fn exercise(
-    config: &HttpConfig,
-    runtime: Pool,
-    migration: Pool,
-    concurrent_migration: Pool,
-    observer: Pool,
-) {
+async fn router(runtime: &Pool) -> Router {
+    let config = crate::test_http_config();
     let identity = Identity::new(
         IdentityStore(runtime.clone()),
         SessionPolicy {
@@ -1176,14 +1171,18 @@ pub async fn exercise(
     )
     .await
     .unwrap();
-    let router = product_router(
-        config,
+    product_router(
+        &config,
         Arc::new(PostgresReadiness {
             pool: runtime.clone(),
             timeout: config.readiness_timeout,
         }),
         identity,
-    );
+    )
+}
+
+pub async fn exercise(runtime: Pool, migration: Pool, concurrent_migration: Pool, observer: Pool) {
+    let router = router(&runtime).await;
     let store = IdentityStore(migration.clone());
     assert_eq!(
         get(&router, "/auth/status", "").await.body,
@@ -1957,10 +1956,6 @@ pub async fn exercise(
 
     concurrent_identity_contract(&router, admin, &migration).await;
     admin_changes_during_login(&router, admin).await;
-    banking::exercise(&router, admin, &migration, &runtime).await;
-    banking::snapshot_job_contract(&router, &job_store, admin, &migration).await;
-    banking::clear_job_contract(&router, &job_store, admin, &migration, &concurrent_store.0).await;
-    banking::import_fifo_contract(&router, admin, &runtime, &migration, &concurrent_store.0).await;
 
     sqlx::query("ALTER TABLE holotes.audit_events ADD CHECK (action <> 'user_created') NOT VALID")
         .execute(&migration)
@@ -2052,4 +2047,30 @@ pub async fn exercise(
     );
     store.recover(admin_login, &hash).await.unwrap();
     assert_eq!(get(&router, "/profile", admin).await.status, 401);
+}
+
+pub async fn exercise_banking(runtime: Pool, migration: Pool, concurrent_migration: Pool) {
+    let hash = Passwords::new(1).hash(PASSWORD.into()).await.unwrap();
+    IdentityStore(migration.clone())
+        .bootstrap("Fixture company", "Europe/Moscow", "bank-admin", &hash)
+        .await
+        .unwrap();
+    let router = router(&runtime).await;
+    let login = sign_in(&router, "bank-admin", PASSWORD).await;
+    assert_eq!(login.status, 200);
+    let admin = &login.cookie("__Host-holotes_session");
+    let job_store = IdentityStore(runtime.clone());
+
+    banking::exercise(&router, admin, &migration, &runtime).await;
+    banking::snapshot_job_contract(&router, &job_store, admin, &migration).await;
+    banking::clear_job_contract(
+        &router,
+        &job_store,
+        admin,
+        &migration,
+        &concurrent_migration,
+    )
+    .await;
+    banking::import_fifo_contract(&router, admin, &runtime, &migration, &concurrent_migration)
+        .await;
 }

@@ -8,19 +8,30 @@ import {
   writeFileSync,
   writeSync,
 } from "node:fs";
+import { lstat, readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+import { execute, launcherEnvironment, stage } from "./e2e-process.mjs";
 import {
+  formatDiagnosticSummary,
+  maxEvents,
+  projectDiagnostic,
   observedFailureIds,
   observedSteps,
   projectFailure,
   validObservation,
+  validPrimary,
 } from "./e2e-diagnostics.mjs";
+
+const maxJournalBytes = 1024 * 1024;
+const truncatedLine = '{"event":"truncated"}\n';
+const failedStatuses = ["failed", "timedOut", "interrupted"];
 
 /** @import {TestCase,TestResult,TestStep,FullConfig,Suite,FullResult} from "@playwright/test/reporter" */
 export default class AcceptanceReporter {
   /** @type {Array<{id:string|null,phase:string|null,test:TestCase}>} */
   tests = [];
   globalErrors = [];
-  failureEvents = [];
   failureSequence = 0;
   lastStarted = null;
   sidecar = null;
@@ -206,29 +217,17 @@ export default class AcceptanceReporter {
             failure = { ...failure, observation: enriched };
         }
       }
-      const sequence = failure ? ++this.failureSequence : null;
-      if (failure) failure = { ...failure, sequence };
       const attempt = {
         status: result.status,
         executed: result.workerIndex >= 0 && result.status !== "skipped",
         retry: result.retry,
         durationMs: result.duration,
-        failure,
+        failure: failure && this.numberFailure(failure, maxEvents),
       };
       (entry.attempts ??= []).push(attempt);
-      if (failure) {
-        const event = {
-          sequence,
-          id: entry.id,
-          ...failure,
-        };
-        if (this.failureEvents.length < 32) this.failureEvents.push(event);
-        else this.markSidecarTruncated();
-      }
       this.appendSidecar({
         event: "end",
         phase: entry.phase,
-        sequence,
         ...attempt,
         id: entry.id,
       });
@@ -295,13 +294,19 @@ export default class AcceptanceReporter {
   appendSidecar(event) {
     if (!this.sidecar || this.sidecarTruncated) return;
     const line = JSON.stringify(event) + "\n";
-    if ((this.sidecarBytes ?? 0) + Buffer.byteLength(line) > 1024 * 1024) {
+    if (
+      (this.sidecarBytes ?? 0) +
+        Buffer.byteLength(line) +
+        truncatedLine.length >
+      maxJournalBytes
+    ) {
       this.markSidecarTruncated();
       return;
     }
     try {
-      writeSync(this.sidecarFd, line);
-      this.sidecarBytes = (this.sidecarBytes ?? 0) + Buffer.byteLength(line);
+      const written = writeSync(this.sidecarFd, line);
+      this.sidecarBytes = (this.sidecarBytes ?? 0) + written;
+      if (written !== Buffer.byteLength(line)) this.collectionFailed = true;
     } catch {
       this.collectionFailed = true;
     }
@@ -317,25 +322,30 @@ export default class AcceptanceReporter {
 
   /** @param {import('@playwright/test/reporter').TestError} error */
   onError(error) {
-    const failure = projectFailure({ global: true, result: error });
-    if (this.globalErrors.length < 33) this.globalErrors.push(failure);
-    else this.markSidecarTruncated();
-    if (this.failureEvents.length < 33)
-      this.failureEvents.push({ sequence: ++this.failureSequence, ...failure });
-    else this.markSidecarTruncated();
-    this.appendSidecar({ event: "global", failure });
+    const failure = this.numberFailure(
+      projectFailure({ global: true, result: error }),
+      maxEvents + 1,
+    );
+    if (failure) {
+      this.globalErrors.push(failure);
+      this.appendSidecar({ event: "global", failure });
+    }
+  }
+
+  numberFailure(failure, limit) {
+    const sequence = ++this.failureSequence;
+    if (sequence <= limit) return { ...failure, sequence };
+    this.markSidecarTruncated();
+    return null;
   }
 
   markSidecarTruncated() {
     if (this.sidecarTruncated) return;
     this.sidecarTruncated = true;
     if (!this.sidecar) return;
-    const marker = '{"event":"truncated"}\n';
-    if ((this.sidecarBytes ?? 0) + Buffer.byteLength(marker) > 1024 * 1024)
-      return;
     try {
-      writeSync(this.sidecarFd, marker);
-      this.sidecarBytes = (this.sidecarBytes ?? 0) + Buffer.byteLength(marker);
+      if (writeSync(this.sidecarFd, truncatedLine) !== truncatedLine.length)
+        this.collectionFailed = true;
     } catch {
       this.collectionFailed = true;
     }
@@ -344,21 +354,13 @@ export default class AcceptanceReporter {
   /** @param {FullResult} result */
   onEnd(result) {
     // Keep browser errors, titles, output and attachments out of this report.
-    const tests = (this.tests ?? []).map(({ id, phase, test }) => ({
+    const tests = this.tests.map(({ id, phase, test, attempts = [] }) => ({
       id,
       phase,
       ...(test.location?.file?.split(/[\\/]/).pop() === "jobs.spec.ts"
         ? { jobStory: true }
         : {}),
-      attempts: (
-        this.tests.find((entry) => entry.test === test)?.attempts ?? []
-      ).map(({ status, executed, retry, durationMs, failure }) => ({
-        status,
-        executed,
-        retry,
-        durationMs,
-        failure,
-      })),
+      attempts,
     }));
     const path = process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
     if (!path) throw new Error("Missing Playwright report path");
@@ -369,7 +371,6 @@ export default class AcceptanceReporter {
           status: result.status,
           tests,
           globalErrors: this.globalErrors,
-          failureEvents: this.failureEvents.slice(0, 33),
           lastStarted: this.lastStarted,
           collectionFailed: this.collectionFailed,
           sidecarTruncated: this.sidecarTruncated === true,
@@ -383,4 +384,676 @@ export default class AcceptanceReporter {
       }
     }
   }
+}
+
+function discardInvalidObservation(failure, phase) {
+  if (
+    failure?.observation === undefined ||
+    (failedStatuses.includes(failure.status) &&
+      observedFailureIds.has(failure.id) &&
+      phase === (failure.id === "auth-prep" ? "auth-prep" : "functional") &&
+      validObservation(failure.observation))
+  )
+    return false;
+  delete failure.observation;
+  return true;
+}
+
+function validAttempt(attempt, id, retry, overflow = false) {
+  const { status, executed, durationMs, failure } = attempt;
+  const failed = failedStatuses.includes(status);
+  return (
+    (failed || status === "passed" || status === "skipped") &&
+    typeof executed === "boolean" &&
+    (status !== "passed" || executed) &&
+    (status !== "skipped" || !executed) &&
+    attempt.retry === retry &&
+    retry <= 20 &&
+    Number.isSafeInteger(durationMs) &&
+    durationMs >= 0 &&
+    (failure === null
+      ? !failed || overflow
+      : failed &&
+        failure?.id === id &&
+        failure.kind !== "global" &&
+        failure.retry === retry &&
+        failure.status === status &&
+        failure.sequence <= maxEvents &&
+        validPrimary(failure))
+  );
+}
+
+function validGlobal(failure) {
+  return (
+    failure?.kind === "global" &&
+    failure.id === null &&
+    failure.retry === null &&
+    failure.status === null &&
+    failure.sequence !== undefined &&
+    validPrimary(failure)
+  );
+}
+
+function matchesJournal(report, journal, incomplete) {
+  return isDeepStrictEqual(
+    incomplete ? report.slice(0, journal.length) : report,
+    journal,
+  );
+}
+
+async function readBrowserJournal(path, expected, phase) {
+  const byId = new Map();
+  const failures = [];
+  const globals = [];
+  let incomplete = false;
+  let truncated = false;
+  let lastStarted = null;
+  function addFailure(failure) {
+    if (failure.sequence !== failures.length + 1) return false;
+    failures.push(failure);
+    return true;
+  }
+  try {
+    const info = await lstat(path);
+    truncated = info.size > maxJournalBytes;
+    if (!info.isFile() || truncated) throw new Error("Invalid browser journal");
+    const lines = (await readFile(path, "utf8")).split("\n");
+    incomplete = lines.pop() !== "";
+    for (const line of lines) {
+      try {
+        const { event, id, phase: eventPhase, ...value } = JSON.parse(line);
+        if (event === "truncated") {
+          truncated = true;
+          break;
+        }
+        if (event === "global") {
+          if (!validGlobal(value.failure) || !addFailure(value.failure))
+            incomplete = true;
+          else globals.push(value.failure);
+          continue;
+        }
+        if (!expected?.includes(id) || !["start", "end"].includes(event)) {
+          incomplete = true;
+          continue;
+        }
+        const state = byId.get(id) ?? { attempts: [], started: false };
+        byId.set(id, state);
+        const retry = state.attempts.length;
+        if (discardInvalidObservation(value.failure, eventPhase))
+          incomplete = true;
+        if (
+          state.unknown ||
+          value.retry !== retry ||
+          retry > 20 ||
+          (event === "start"
+            ? state.started
+            : !state.started ||
+              eventPhase !== phase ||
+              !validAttempt(value, id, retry) ||
+              (value.failure && !addFailure(value.failure)))
+        ) {
+          state.unknown = true;
+          incomplete = true;
+        } else {
+          state.started = event === "start";
+          if (state.started) lastStarted = id;
+          else state.attempts.push(value);
+        }
+      } catch {
+        incomplete = true;
+      }
+    }
+  } catch {
+    incomplete = true;
+  }
+  return {
+    byId,
+    failures,
+    globals,
+    lastStarted,
+    truncated,
+    incomplete:
+      incomplete ||
+      truncated ||
+      [...byId.values()].some((state) => state.started),
+  };
+}
+
+export async function runBrowserPhase(
+  discovery,
+  phase,
+  expected,
+  parent,
+  jobs,
+  {
+    diagnostic,
+    extended,
+    outputDirectory,
+    npmRoot,
+    host,
+    env,
+    x1,
+    id,
+    eventFile,
+    selection,
+    recordProcess,
+    commandError,
+    verifyStand,
+    runProcess = execute,
+  },
+) {
+  const phaseName = discovery ? "preflight" : phase;
+  const workload = jobs ? "jobs" : phase;
+  if (
+    !discovery &&
+    !["setup", "auth-prep", "functional", "import", "rules", "clear"].includes(
+      phase,
+    )
+  )
+    throw new Error("Unknown browser phase");
+  if (
+    !discovery &&
+    expected.some((id) => Object.hasOwn(diagnostic.results, id))
+  )
+    throw new Error("Repeated browser scenario");
+  diagnostic.currentPhase = phaseName;
+  if (extended && !discovery) await verifyStand(phase, parent);
+  const reportPath = join(
+    outputDirectory,
+    `playwright-${discovery ? "list" : "run"}-${workload}.json`,
+  );
+  const eventsPath = `${reportPath}.events.jsonl`;
+  const grep = expected?.map((id) => `(?:^|\\s)@case-${id}(?=\\s|$)`).join("|");
+  const command = [
+    process.platform === "linux" && !discovery
+      ? "scripts/e2e-browser-cli.mjs"
+      : "node_modules/@playwright/test/cli.js",
+    "test",
+    "--workers=1",
+    ...(discovery ? ["--list"] : []),
+    ...(grep ? ["--grep", grep] : []),
+  ];
+  const playOptions = {
+    cwd: npmRoot,
+    env: {
+      ...(jobs
+        ? {
+            ...host,
+            DOCKER_CONFIG: undefined,
+            HOLOTES_BROWSER_PATH: env.HOLOTES_BROWSER_PATH,
+            HOLOTES_E2E_BROWSER_BINARY: env.HOLOTES_E2E_BROWSER_BINARY,
+            HOLOTES_E2E_URL: env.HOLOTES_E2E_URL,
+            ...jobs,
+          }
+        : env),
+      ...launcherEnvironment(),
+      HOLOTES_E2E_PLAYWRIGHT_REPORT: reportPath,
+      ...(!discovery ? { HOLOTES_E2E_DIAGNOSTICS_EVENTS: eventsPath } : {}),
+      ...(x1 && !discovery ? { HOLOTES_E2E_X1_EVENTS: eventFile } : {}),
+      ...(extended &&
+      !discovery &&
+      phase === "import" &&
+      selection?.requested.length === 1 &&
+      selection.requested[0] === "import-performance-standard"
+        ? { HOLOTES_E2E_BASELINE_IMPORT: "1" }
+        : {}),
+      ...(discovery ? { HOLOTES_E2E_DISCOVERY: "1" } : {}),
+    },
+    onResult: recordProcess,
+    limit: 8 * 1024 * 1024,
+  };
+  // Standard benchmark body plus setup/teardown; x100 import is watchdog-bounded.
+  if (extended && !discovery && ["functional", "import"].includes(phase)) {
+    if (
+      phase === "import" &&
+      (selection?.requested.length !== 1 ||
+        selection.requested[0] !== "import-performance-standard")
+    )
+      throw new Error("x100 import requires the approved standard scenario");
+    for (const key of Object.keys(playOptions.env))
+      if (key.startsWith("HOLOTES_BASELINE_")) delete playOptions.env[key];
+    // Let Playwright flush the reporter before the watchdog reserve.
+    const remaining = Math.floor(parent.deadline - performance.now()) - 10_000;
+    if (remaining <= 0) throw new Error("No baseline workload budget left");
+    command.push("--global-timeout", String(remaining));
+    diagnostic.globalTimeoutMs = remaining;
+  }
+  const result = await runProcess(
+    process.execPath,
+    command,
+    playOptions,
+    stage(
+      discovery
+        ? 30_000
+        : (expected.length * (phase === "functional" ? 300 : 600) + 30) *
+            1000 *
+            (extended && ["functional", "import"].includes(phase)
+              ? extended.profile.multiplier
+              : 1),
+      parent,
+    ),
+    `Playwright ${discovery ? "list" : "run"} ${workload}`,
+  );
+  const code = result.code;
+  const processSummary = {
+    outcome: [
+      "passed",
+      "failed",
+      "timeout",
+      "output-limit",
+      "process-error",
+      "termination-unconfirmed",
+    ].includes(result.outcome)
+      ? result.outcome
+      : result.outcome === "cancelled"
+        ? "interrupted"
+        : result.signal
+          ? "signaled"
+          : "unknown",
+    code:
+      !result.signal &&
+      Number.isSafeInteger(code) &&
+      code >= 0 &&
+      code <= 2147483647
+        ? code
+        : null,
+    signal: [
+      "SIGTERM",
+      "SIGKILL",
+      "SIGINT",
+      "SIGHUP",
+      "SIGQUIT",
+      "SIGABRT",
+      "SIGSEGV",
+    ].includes(result.signal)
+      ? result.signal
+      : result.signal
+        ? "unknown"
+        : null,
+    durationMs: Number.isSafeInteger(result.durationMs)
+      ? Math.min(86400000, Math.max(0, result.durationMs))
+      : 0,
+    closed: result.closed === true,
+    firstFailure: [
+      "timeout",
+      "output-limit",
+      "process-error",
+      "termination-unconfirmed",
+    ].includes(result.outcome)
+      ? result.outcome === "timeout"
+        ? "timeout"
+        : "process"
+      : result.firstFailure
+        ? "process"
+        : result.signal
+          ? "process"
+          : null,
+    interruption:
+      result.outcome === "timeout"
+        ? "timeout"
+        : result.outcome === "output-limit"
+          ? "output-limit"
+          : result.outcome === "cancelled"
+            ? "cancelled"
+            : result.signal
+              ? "signal"
+              : null,
+  };
+  let report;
+  let reportState = "valid";
+  try {
+    const raw = await readFile(reportPath, "utf8");
+    try {
+      report = JSON.parse(raw);
+    } catch {
+      reportState = "invalid-json";
+    }
+    if (
+      reportState === "valid" &&
+      (!report ||
+        !Array.isArray(report.tests) ||
+        report.tests.some(
+          (test) =>
+            !test ||
+            !Array.isArray(test.attempts) ||
+            test.attempts.some((attempt) => !attempt),
+        ) ||
+        !Array.isArray(report.globalErrors) ||
+        (report.collectionFailed !== undefined &&
+          typeof report.collectionFailed !== "boolean") ||
+        typeof report.sidecarTruncated !== "boolean" ||
+        !["passed", "failed", "timedout", "interrupted", "unknown"].includes(
+          report.status,
+        ))
+    )
+      reportState = "invalid-schema";
+  } catch (error) {
+    reportState = error?.code === "ENOENT" ? "missing" : "unreadable";
+  }
+  if (
+    reportState === "valid" &&
+    expected &&
+    JSON.stringify(report.tests.map((test) => test.id).sort()) !==
+      JSON.stringify([...expected].sort())
+  )
+    reportState = "id-mismatch";
+  let failures = [];
+  if (reportState === "valid") {
+    for (const test of report.tests)
+      for (const attempt of test.attempts)
+        if (discardInvalidObservation(attempt.failure, test.phase))
+          report.collectionFailed = true;
+    failures = [
+      ...report.tests.flatMap((test) =>
+        test.attempts.map((attempt) => attempt.failure).filter(Boolean),
+      ),
+      ...report.globalErrors,
+    ];
+    const overflow =
+      report.sidecarTruncated === true && failures.length >= maxEvents;
+    const shapeOkay = report.tests.every(
+      (test) =>
+        typeof test.id === "string" &&
+        /^[a-z0-9][a-z0-9_-]{0,95}$/.test(test.id) &&
+        [
+          "functional",
+          "setup",
+          "auth-prep",
+          "import",
+          "rules",
+          "clear",
+          "baseline",
+        ].includes(test.phase) &&
+        (discovery || test.phase === phase) &&
+        test.attempts.every((attempt, retry) =>
+          validAttempt(attempt, test.id, retry, overflow),
+        ),
+    );
+    const uniqueIds = new Set(report.tests.map((test) => test.id));
+    const passedShape = discovery
+      ? report.lastStarted == null &&
+        report.tests.every((test) => test.attempts.length === 0)
+      : report.tests.every(
+          ({ attempts }) =>
+            attempts.length === 1 && attempts[0].status === "passed",
+        );
+    if (
+      !shapeOkay ||
+      uniqueIds.size !== report.tests.length ||
+      !report.globalErrors.every(validGlobal) ||
+      (report.lastStarted != null && !uniqueIds.has(report.lastStarted)) ||
+      failures.length > maxEvents + 1 ||
+      (report.status === "passed" && (failures.length !== 0 || !passedShape))
+    )
+      reportState = "invalid-schema";
+    else {
+      failures.sort((a, b) => a.sequence - b.sequence);
+      if (failures.some((failure, index) => failure.sequence !== index + 1))
+        reportState = "invalid-schema";
+    }
+  }
+  const actualReportIds = Array.isArray(report?.tests)
+    ? report.tests
+        .map((test) => test?.id)
+        .filter(
+          (value) =>
+            typeof value === "string" &&
+            /^[a-z0-9][a-z0-9_-]{0,95}$/.test(value),
+        )
+    : [];
+  const extraReportCount = expected
+    ? actualReportIds.filter((id) => !expected.includes(id)).length
+    : 0;
+  const journal = discovery
+    ? null
+    : await readBrowserJournal(eventsPath, expected, phase);
+  if (
+    reportState === "valid" &&
+    journal &&
+    ((!journal.incomplete && report.lastStarted !== journal.lastStarted) ||
+      !matchesJournal(
+        report.globalErrors,
+        journal.globals,
+        journal.incomplete,
+      ) ||
+      !report.tests.every(({ id, attempts }) =>
+        matchesJournal(
+          attempts,
+          journal.byId.get(id)?.attempts ?? [],
+          journal.incomplete,
+        ),
+      ))
+  )
+    reportState = "invalid-schema";
+  const reportValid = reportState === "valid";
+  if (!reportValid) {
+    report = undefined;
+    failures = journal?.failures ?? [];
+  }
+  const byId = new Map(report?.tests.map((test) => [test.id, test.attempts]));
+  const results = new Map(
+    (expected ?? []).map((id) => {
+      const observed = journal?.byId.get(id);
+      const entries =
+        byId.get(id) ?? (observed?.unknown ? null : observed?.attempts);
+      const result = entries
+        ? {
+            status:
+              !reportValid && observed?.started
+                ? "started"
+                : (entries.at(-1)?.status ?? "not-started"),
+            executed: entries.some((a) => a.executed),
+          }
+        : { status: "unknown", executed: false };
+      if (!discovery) diagnostic.results[id] = result;
+      return [id, result];
+    }),
+  );
+  // Validate each browser report separately but count all functional owners.
+  if (!discovery && phase === "functional" && selection)
+    for (const id of selection.phases.functional)
+      results.set(
+        id,
+        diagnostic.results[id] ?? { status: "not-started", executed: false },
+      );
+  const finalAttempts = [...results.values()];
+  const unexecutedIds = [...results]
+    .filter(
+      ([, a]) => !a.executed && !["unknown", "started"].includes(a.status),
+    )
+    .map(([id]) => id);
+  const reportProjection = {
+    state: reportState,
+    status: report?.status ?? null,
+    selected: expected ? results.size : null,
+    executed: finalAttempts.filter((a) => a.executed).length,
+    started: finalAttempts.filter((a) => a.status === "started").length,
+    unknown: finalAttempts.filter((a) => a.status === "unknown").length,
+    passed: finalAttempts.filter(
+      (attempt) => attempt.status === "passed" && attempt.executed,
+    ).length,
+    failed: finalAttempts.filter((attempt) =>
+      failedStatuses.includes(attempt.status),
+    ).length,
+    skipped: finalAttempts.filter((attempt) => attempt.status === "skipped")
+      .length,
+    unexecuted: expected ? unexecutedIds.length : null,
+    unexecutedIds,
+    lastStarted: report?.lastStarted ?? journal?.lastStarted ?? null,
+    extra: reportState === "id-mismatch" ? extraReportCount : 0,
+    failures: (report?.tests ?? [])
+      .flatMap((test) =>
+        (test.attempts ?? [])
+          .filter((attempt) => attempt.status !== "passed")
+          .map((attempt) => ({
+            id: test.id,
+            attempts: test.attempts.length,
+            status: attempt.status,
+            executed: attempt.executed,
+            retry: attempt.retry,
+            durationMs: attempt.durationMs,
+          })),
+      )
+      .slice(0, 10000),
+  };
+  const fallbackPrimary = () => ({
+    kind:
+      processSummary.outcome === "timeout"
+        ? "timeout"
+        : reportState !== "valid" || report?.status !== "passed"
+          ? "report"
+          : "process",
+    id: null,
+    retry: null,
+    status: null,
+    matcher: null,
+    file: null,
+    line: null,
+    column: null,
+    source: null,
+    operation: null,
+    service: null,
+    exit: processSummary.code,
+    code:
+      processSummary.interruption ??
+      (processSummary.outcome === "passed" ? null : "unknown"),
+    sqlState: null,
+    health: null,
+    oomKilled: null,
+    expectedStatus: null,
+    actualStatus: null,
+    test: null,
+  });
+  const processFirst =
+    Boolean(processSummary.interruption) ||
+    [
+      "timeout",
+      "output-limit",
+      "process-error",
+      "termination-unconfirmed",
+      "signaled",
+      "interrupted",
+    ].includes(processSummary.outcome);
+  const reportFailure =
+    reportValid &&
+    (report.status !== "passed" ||
+      report.collectionFailed ||
+      report.sidecarTruncated ||
+      journal?.incomplete);
+  const processFallback = () => ({
+    ...fallbackPrimary(),
+    kind: processSummary.outcome === "timeout" ? "timeout" : "process",
+  });
+  const reportFallback = () => ({
+    ...fallbackPrimary(),
+    kind: "report",
+    code: reportState === "valid" ? null : "unknown",
+  });
+  const primaryFailure = processFirst
+    ? processFallback()
+    : (failures[0] ??
+      (reportFailure || !reportValid
+        ? reportFallback()
+        : processSummary.outcome === "passed"
+          ? null
+          : processFallback()));
+  const truncated =
+    report?.sidecarTruncated === true ||
+    journal?.truncated === true ||
+    (processFirst && failures.length > maxEvents);
+  const secondaryStart = processFirst ? 0 : 1;
+  diagnostic.playwright = {
+    phase: phaseName,
+    process: processSummary,
+    report: reportProjection,
+    primary: primaryFailure,
+    secondary: failures.slice(secondaryStart, secondaryStart + maxEvents),
+    expected,
+    evidenceComplete:
+      reportValid &&
+      !journal?.incomplete &&
+      !report?.collectionFailed &&
+      !truncated,
+    truncated,
+    evidenceCode:
+      reportState !== "valid"
+        ? reportState === "missing"
+          ? "report-missing"
+          : reportState === "unreadable"
+            ? "report-unreadable"
+            : "report-invalid"
+        : journal?.incomplete || report.sidecarTruncated
+          ? "sidecar-incomplete"
+          : report?.collectionFailed || truncated
+            ? "diagnostics-incomplete"
+            : null,
+  };
+  if (
+    !discovery &&
+    (result.outcome !== "passed" ||
+      !diagnostic.playwright.evidenceComplete ||
+      report.status !== "passed")
+  ) {
+    {
+      const current = projectDiagnostic({
+        schema: 1,
+        stage: "e2e",
+        status: "failed",
+        phase: phaseName,
+        process: processSummary,
+        report: reportProjection,
+        primary: diagnostic.playwright.primary,
+        secondary: diagnostic.playwright.secondary,
+        cleanup: {
+          status: "not-run",
+          confirmed: false,
+          remaining: null,
+          unknownOperations: 0,
+          errors: [],
+        },
+        evidence: {
+          complete: diagnostic.playwright.evidenceComplete,
+          truncated: diagnostic.playwright.truncated,
+          ...(diagnostic.playwright.evidenceCode
+            ? { code: diagnostic.playwright.evidenceCode }
+            : {}),
+        },
+        runId: id,
+      });
+      console.error(formatDiagnosticSummary(current));
+    }
+  }
+  if (!reportValid) {
+    const error =
+      result.outcome === "passed"
+        ? new Error(`Playwright ${phase} report ${reportState}`)
+        : commandError(result);
+    error.cause = { process: processSummary, report: reportState };
+    throw error;
+  }
+  if (report.collectionFailed) diagnostic.collectionFailed = true;
+  if (
+    !diagnostic.playwright.evidenceComplete ||
+    result.outcome !== "passed" ||
+    report.status !== "passed" ||
+    (!discovery &&
+      expected.some(
+        (id) =>
+          diagnostic.results[id].status !== "passed" ||
+          !diagnostic.results[id].executed,
+      ))
+  )
+    throw Object.assign(
+      new Error(
+        `Playwright ${phase} did not pass all selected scenarios (exit ${code})`,
+      ),
+      {
+        cause: {
+          process: processSummary,
+          report: reportState,
+          primary: diagnostic.playwright.primary,
+        },
+      },
+    );
+  return report.tests;
 }

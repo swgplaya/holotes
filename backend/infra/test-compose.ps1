@@ -4,14 +4,17 @@
 param(
     [string]$Docker = 'docker', [string]$Context = 'desktop-linux',
     [switch]$Rebuild, [string]$VerifyImage, [switch]$OnlyRustPostgres, [string]$BackendImage,
-    [ValidateSet('Fresh','Upgrade')][string]$TimeZoneCase
+    [ValidateSet('Fresh','Upgrade')][string]$TimeZoneCase,
+    [ValidateSet('Contract','Rollback')][string]$BulkCase
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
+. (Join-Path $PSScriptRoot 'postgres-test-plan.ps1')
 if ($BackendImage -and $Rebuild) { throw 'Rebuild requires building the backend from source' }
 if ($OnlyRustPostgres -and [string]::IsNullOrWhiteSpace($VerifyImage)) { throw 'OnlyRustPostgres requires VerifyImage' }
 if ($TimeZoneCase -and !$OnlyRustPostgres) { throw 'TimeZoneCase requires OnlyRustPostgres' }
+if ($BulkCase -and (!$OnlyRustPostgres -or $TimeZoneCase)) { throw 'BulkCase requires OnlyRustPostgres and cannot be combined with TimeZoneCase' }
 foreach ($ref in @($VerifyImage,$BackendImage)) {
     if ($ref -and $ref -cnotmatch '^sha256:[a-f0-9]{64}$') { throw 'Prebuilt artifacts require a prepared immutable image ID' }
 }
@@ -49,9 +52,13 @@ $state = @{ LastInventory = $null; Inventory = $null }
 $script:ciPhase = 'engine'
 $script:ciPrimary = $null
 $script:ciPrimaryProcess = $null
-$script:lastResult = $null
 $script:ciFailurePhase = $null
-$script:ciReport = $null
+$postgresResults = [ordered]@{}
+if ($VerifyImage) {
+    $profile = if ($BulkCase) { $BulkCase } else { $TimeZoneCase }
+    foreach ($test in Get-PostgresTestPlan $profile) { $postgresResults.Add($test,$null) }
+    if (!$postgresResults.Count) { throw 'Empty PostgreSQL test profile' }
+}
 $script:ciWriteFailed = $false
 $script:ciExpectedStatus = $null
 $script:ciActualStatus = $null
@@ -64,7 +71,7 @@ function Set-CiPhase([string]$Phase) {
     } else { $script:ciPhase = 'unknown' }
 }
 function Get-CiPhase([string]$Name) {
-    if ($Name -match '^Cargo test (postgres_foundation|paired_session_isolation|tz_fresh|tz_miss|tz_success|tz_refresh|tz_empty_upgrade)$') { return 'foundation' }
+    if ($Name.StartsWith('Cargo test ', [StringComparison]::Ordinal)) { return 'foundation' }
     if ($Name -match '^HTTPS probe ') { return 'health' }
     if ($Name -match '^artifact ') { return 'artifact' }
     if ($Name -match '^docker ') { if ($script:ciPhase -in @('engine','artifact','db-start','migration','ledger','isolation','foundation','health','roles','persistence','sigterm','tls-positive','tls-negative')) { return $script:ciPhase }; return 'engine' }
@@ -80,7 +87,7 @@ function New-CiPrimary([string]$Kind, [string]$Name, $Result, [string]$TestName)
     $phaseForFailure = $script:ciPhase
     $exitCode = if ($Result -and $Result.code -is [ValueType] -and $Result.code -isnot [bool] -and $Result.code -isnot [double] -and $Result.code -isnot [decimal] -and $Result.code -ge 0 -and $Result.code -le 255) { [int]$Result.code } else { $null }
     $location = $null
-    if ($Result -and $TestName -in @('postgres_foundation','paired_session_isolation','tz_fresh','tz_miss','tz_success','tz_refresh','tz_empty_upgrade')) {
+    if ($Result -and $TestName) {
         $text = ([string]$Result.stdout) + "`n" + ([string]$Result.stderr)
         $match = [regex]::Match($text, '(?m)^(?:thread ''[^'']+''(?: \(\d+\))? panicked at |[ \t]*at )(?:(?:[^ \r\n]*[\\/])?(?:backend[\\/])?crates[\\/]server[\\/]tests[\\/]postgres\.rs):(\d+):(\d+):?\s*$')
         [int]$line = 0
@@ -93,7 +100,7 @@ function New-CiPrimary([string]$Kind, [string]$Name, $Result, [string]$TestName)
         source=$(if ($location) {$location.source} else {$null}); operation=$(if ($Kind -eq 'cargo') { if ($TestName) {'cargo-test'} else {'cargo'} } elseif ($script:ciPhase -eq 'health') {'https-probe'} elseif ($Name -match '^compose (up|start|stop|restart|down|ps|logs|exec|run|build|config)$') { 'compose-' + $Matches[1] } elseif ($Name -match '^docker (info|context|inspect|image|build|run|exec|logs|ps|network|volume|rm|stop|start|wait|kill|update)$') { 'docker-' + $Matches[1] } else {$null}); service=$(if ($script:ciPhase -eq 'db-start') {'db'} elseif ($script:ciPhase -eq 'health') {'server'} else {$null}); exit=$exitCode
         code=$(if ($Result -and $Result.outcome -eq 'timeout') {'timeout'} elseif ($Result -and $Result.outcome -eq 'output-limit') {'output-limit'} elseif ($Result -and $Result.outcome -eq 'spawn-error') {'spawn-error'} else {$null})
         sqlState=$null; health=$script:ciHealth; oomKilled=$null; expectedStatus=$script:ciExpectedStatus; actualStatus=$script:ciActualStatus
-        test=$(if ($TestName -in @('postgres_foundation','paired_session_isolation','tz_fresh','tz_miss','tz_success','tz_refresh','tz_empty_upgrade')) {$TestName} else {$null})
+        test=$(if ($TestName) {$TestName} else {$null})
     }
     $script:ciFailurePhase = $phaseForFailure
     $script:ciPrimaryProcess = $Result
@@ -103,17 +110,38 @@ function New-CiPrimary([string]$Kind, [string]$Name, $Result, [string]$TestName)
         $sqlStates = [regex]::Matches($text,'(?im)^\s*(?:SQLSTATE|sqlstate)[: =]+([0-9A-Z]{5})(?:\s|$)')
         if ($sqlStates.Count -eq 1) { $script:ciPrimary.sqlState = $sqlStates[0].Groups[1].Value.ToUpperInvariant() }
     }
-    if ($TestName) {
-        $summary = [regex]::Match(([string]$Result.stdout + "`n" + [string]$Result.stderr), '(?m)^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;')
-        $script:ciReport = [ordered]@{
-            state=$(if ($summary.Success) {'valid'} else {'invalid-schema'}); status=$(if ($summary.Success -and $summary.Groups[1].Value -eq 'ok') {'passed'} elseif ($summary.Success) {'failed'} else {'unknown'})
-            selected=1; executed=$(if ($summary.Success) {[int]$summary.Groups[2].Value + [int]$summary.Groups[3].Value} else {$null})
-            passed=$(if ($summary.Success) {[int]$summary.Groups[2].Value} else {$null}); failed=$(if ($summary.Success) {[int]$summary.Groups[3].Value} else {$null})
-            skipped=$(if ($summary.Success) {[int]$summary.Groups[4].Value} else {$null}); unexecuted=$(if ($summary.Success) {0} else {$null}); unexecutedIds=@($(if ($summary.Success) {@()} else {@($TestName)})); lastStarted=$(if ($text -match "(?m)^test $([regex]::Escape($TestName)) \.\.\.") {$TestName} else {$null}); extra=0
-            failures=@($(if ($Kind -eq 'cargo' -and $summary.Success -and $summary.Groups[3].Value -ne '0') {@(@{id=$TestName;attempts=1;status='failed';executed=$true;retry=0;durationMs=$(if ($Result.durationMs -is [ValueType] -and $Result.durationMs -isnot [bool] -and $Result.durationMs -isnot [double] -and $Result.durationMs -isnot [decimal]) {[Math]::Min([long]86400000,[Math]::Max([long]0,[long]$Result.durationMs))} else {$null})})} else {@()}))
+    [Console]::Error.WriteLine("$($script:ciPhase) failed kind=$Kind$(if ($TestName) {" test=$TestName"})$(if ($location) {" $($location.file):$($location.line):$($location.column)"})$(if ($null -ne $exitCode) {" exit=$exitCode"})")
+}
+function Get-PostgresTestReport {
+    if (!$postgresResults.Count) { return }
+    $passed = 0
+    $unknown = 0
+    $lastStarted = $null
+    $failures = @()
+    $unexecutedIds = @()
+    foreach ($name in $postgresResults.Keys) {
+        $result = $postgresResults[$name]
+        if (!$result) {
+            $unexecutedIds += $name
+            continue
+        }
+        switch ($result.Status) {
+            'passed' { $passed++; $lastStarted = $name }
+            'failed' {
+                $failures += @{id=$name;attempts=1;status='failed';executed=$true;retry=0;durationMs=$result.DurationMs}
+                $lastStarted = $name
+            }
+            'unknown' { $unknown++; $unexecutedIds += $name }
         }
     }
-    [Console]::Error.WriteLine("$($script:ciPhase) failed kind=$Kind$(if ($TestName) {" test=$TestName"})$(if ($location) {" $($location.file):$($location.line):$($location.column)"})$(if ($null -ne $exitCode) {" exit=$exitCode"})")
+    [ordered]@{
+        state=$(if ($unknown) {'invalid-schema'} else {'valid'})
+        status=$(if ($passed -eq $postgresResults.Count) {'passed'} else {'failed'})
+        selected=$postgresResults.Count; executed=$passed + $failures.Count
+        passed=$passed; failed=$failures.Count; skipped=0; unknown=$unknown
+        unexecuted=$unexecutedIds.Count; unexecutedIds=$unexecutedIds; lastStarted=$lastStarted
+        extra=0; failures=$failures
+    }
 }
 function Write-CiDiagnostic {
     $targetName = if ($env:GITHUB_ACTIONS -ceq 'true') { 'compose.json' } else { 'diagnostics-v1.json' }
@@ -130,7 +158,7 @@ function Write-CiDiagnostic {
             $duration = if ($processResult.durationMs -is [ValueType] -and $processResult.durationMs -isnot [bool] -and $processResult.durationMs -isnot [double] -and $processResult.durationMs -isnot [decimal] -and $processResult.durationMs -ge 0) {[Math]::Min([long]86400000,[long]$processResult.durationMs)} else {0}
             $process = [ordered]@{ outcome=$outcome; code=$(if ($signal) {$null} else {$script:ciPrimary.exit}); signal=$signal; durationMs=$duration; closed=($processResult.closed -eq $true); firstFailure=$(if ($processResult.outcome -in @('timeout','output-limit','spawn-error','process-error','termination-unconfirmed')) {'process'} else {$script:ciPrimary.kind}); interruption=$(if ($processResult.outcome -eq 'timeout') {'timeout'} elseif ($processResult.outcome -eq 'output-limit') {'output-limit'} elseif ($signal) {'signal'} elseif ($processResult.outcome -eq 'termination-unconfirmed') {'unknown'} else {$null}) }
         }
-        $report = $script:ciReport
+        $report = Get-PostgresTestReport
         $unknownOperationCount = @($operations | Where-Object { $_.State -ne 'acknowledged' }).Count
         $remaining = $null
         if ($state.Inventory -and $state.Inventory.Count -eq 4 -and $state.Inventory.Contains('containers') -and $state.Inventory.Contains('probes') -and $state.Inventory.Contains('networks') -and $state.Inventory.Contains('volumes') -and $state.Inventory.containers.Contains('Resources') -and $state.Inventory.probes.Contains('Resources') -and $state.Inventory.networks.Contains('Resources') -and $state.Inventory.volumes.Contains('Resources')) {
@@ -149,7 +177,7 @@ function Write-CiDiagnostic {
         $evidence = [ordered]@{complete=($cleanupStatus -eq 'passed' -and (!$report -or $report.state -eq 'valid'));truncated=$false}
         if ($report -and $report.state -ne 'valid') {$evidence.code='report-invalid'}
         elseif ($script:ciPrimary -and !$report -and !$process) {$evidence.code='diagnostics-incomplete'}
-        $value = [ordered]@{ schema=1; stage='compose'; status=$(if (!$script:ciPrimary -and $cleanupStatus -eq 'passed') {'passed'} elseif ($script:ciPrimary) {'failed'} else {'incomplete'}); phase=$phaseValue; process=$process; report=$report; primary=$script:ciPrimary; secondary=@(); cleanup=$cleanup; evidence=$evidence; images=@{verify=$(if ($VerifyImage) {$VerifyImage} else {$null});runtime=$(if ($BackendImage) {$BackendImage} else {$null})} }
+        $value = [ordered]@{ schema=1; stage='compose'; status=$(if (!$script:ciPrimary -and $cleanupStatus -eq 'passed' -and (!$report -or $report.status -eq 'passed')) {'passed'} elseif ($script:ciPrimary) {'failed'} else {'incomplete'}); phase=$phaseValue; process=$process; report=$report; primary=$script:ciPrimary; secondary=@(); cleanup=$cleanup; evidence=$evidence; images=@{verify=$(if ($VerifyImage) {$VerifyImage} else {$null});runtime=$(if ($BackendImage) {$BackendImage} else {$null})} }
         if ($env:GITHUB_SHA -cmatch '^[a-f0-9]{40}$') { $value.commit=$env:GITHUB_SHA }
         if ($env:GITHUB_ACTIONS -ceq 'true') {
             $diagnosticModule = Join-Path (Split-Path $root) 'frontend/scripts/e2e-diagnostics.mjs'
@@ -189,12 +217,13 @@ function Safe-Text([string]$Text) {
 function Write-Ownership([System.Collections.IDictionary]$Record) {
     Add-Content -LiteralPath (Join-Path $scratch 'ownership.jsonl') -Value ($Record | ConvertTo-Json -Compress -Depth 7)
 }
-function Invoke-Bounded([string]$Executable, [string[]]$Arguments, [string]$Phase, [int]$Ms, [string]$InputText) {
+function Invoke-Bounded([string]$Executable, [string[]]$Arguments, [string]$Phase, [int]$Ms, [string]$InputText, [hashtable]$Artifact) {
     $script:ciPhase = Get-CiPhase $Phase
     if ($cleanupClock) { $Ms = [int][Math]::Min($Ms, 105000 - $cleanupClock.ElapsedMilliseconds) }
     if ($Ms -le 0) { throw "Deadline elapsed for $Phase" }
     $request = @{ executable = $Executable; args = @($Arguments); cwd = $root; ms = $Ms; phase = $Phase }
     if ($InputText) { $request.input = $InputText }
+    if ($Artifact) { $request.artifact = $Artifact }
     $old = [Environment]::GetEnvironmentVariable('HOLOTES_PROCESS_REQUEST','Process')
     try {
         $env:HOLOTES_PROCESS_REQUEST = ConvertTo-Json $request -Compress -Depth 4
@@ -209,7 +238,6 @@ function Invoke-Bounded([string]$Executable, [string[]]$Arguments, [string]$Phas
     } finally {
         [Environment]::SetEnvironmentVariable('HOLOTES_PROCESS_REQUEST',$old,'Process')
     }
-    $script:lastResult = $response
     $metrics = $response | Select-Object phase,outcome,code,signal,closed,durationMs
     try {
         Add-Content -LiteralPath (Join-Path $scratch 'processes.jsonl') -Value ($metrics | ConvertTo-Json -Compress)
@@ -239,7 +267,7 @@ function Engine([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0), 
         }
         if ($script:ciPrimary -eq $null) {
             $kind = if ($Phase -match '^Cargo test ') {'cargo'} elseif ($Phase -match '^compose ') {'compose'} elseif ($Phase -match 'HTTPS probe|TLS') {'tls'} elseif ($Phase -match 'health|ready') {'readiness'} else {'process'}
-            $testName = if ($Phase -match '^Cargo test (postgres_foundation|paired_session_isolation|tz_fresh|tz_miss|tz_success|tz_refresh|tz_empty_upgrade)$') {$Matches[1]} else {$null}
+            $testName = if ($kind -eq 'cargo') { $Phase.Substring('Cargo test '.Length) }
             New-CiPrimary $kind $Phase $result $testName
         }
         throw "$Phase failed ($($result.outcome), exit $($result.code))"
@@ -257,19 +285,12 @@ function Compose([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0),
     $mutation = if ($operation -in @('up','run','start','build','restart')) { $phase }
     Engine ($compose + $Arguments) -Ms $Ms -Allowed $Allowed -Raw:$Raw -Mutation $mutation -Phase $phase
 }
-function Invoke-Probe([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0), [string]$FailureName) {
+function Invoke-Probe([string[]]$Arguments, [int]$Ms = 15000, [int[]]$Allowed = @(0), [switch]$Raw, [string]$TestName) {
     $name = "$project-probe-$([guid]::NewGuid().ToString('N'))"
     $owned.Add([ordered]@{ Type = 'container'; Name = $name; State = 'intent'; Label = $runLabel })
     Write-Ownership $owned[$owned.Count - 1]
-    $phase = if ($FailureName) { "Cargo test $FailureName" } else { $null }
-    try {
-        Engine (@('run','--rm','--name',$name,'--label',$runLabel) + $Arguments) -Ms $Ms -Allowed $Allowed -Resource $name -Phase $phase
-    } catch {
-        if ($FailureName) {
-            if ($script:ciPrimary -eq $null) { New-CiPrimary 'cargo' $phase $script:lastResult $FailureName }
-        }
-        throw
-    }
+    $phase = if ($TestName) { "Cargo test $TestName" }
+    Engine (@('run','--rm','--name',$name,'--label',$runLabel) + $Arguments) -Ms $Ms -Allowed $Allowed -Raw:$Raw -Resource $name -Phase $phase
 }
 function Use-Artifact([string]$Target, [string]$Image, [string]$EngineId) {
     $vars = @{
@@ -299,12 +320,9 @@ function Use-Artifact([string]$Target, [string]$Image, [string]$EngineId) {
         }
         $action = if ($Image) { 'verify-artifact' } else { 'prepare' }
         $ms = if ($Image) { 240000 } else { 1800000 }
-        $result = Invoke-Bounded $node @((Join-Path (Split-Path $root) 'frontend/scripts/e2e.mjs'), "--$action=$Target") "artifact $action $Target" $ms
+        $result = Invoke-Bounded $node @((Join-Path (Split-Path $root) 'frontend/scripts/e2e.mjs'), "--$action=$Target") "artifact $action $Target" $ms -Artifact @{directory=$scratch;target=$Target;id=$Image}
         if ($result.outcome -ne 'passed') { throw "Artifact $action failed ($($result.outcome), exit $($result.code))" }
-        $allArtifactLines = @([regex]::Matches($result.stdout, '(?m)^Artifact\s.*$'))
-        $match = [regex]::Matches($result.stdout, "(?m)^Artifact $Target (sha256:[a-f0-9]{64}) \((built|available)\)$")
-        Assert ($allArtifactLines.Count -eq 1 -and $match.Count -eq 1 -and (!$Image -or ($match[0].Groups[1].Value -ceq $Image -and $match[0].Groups[2].Value -ceq 'available')) -and ($Image -or $match[0].Groups[2].Value -ceq 'built')) 'Artifact confirmation did not return the expected ID'
-        $match[0].Groups[1].Value
+        $result.artifact
     } finally {
         foreach ($name in $savedVerifier.Keys) {
             [Environment]::SetEnvironmentVariable($name,$savedVerifier[$name],'Process')
@@ -397,7 +415,8 @@ function Admin-Sql([string]$Query) {
 }
 function Db-Sql([string]$Database, [string]$Query) {
     Assert-PinnedEngine
-    Assert ($script:db -cmatch '^[a-f0-9]{64}$' -and $Database -cin @('holotes_dev','holotes_foundation_test')) 'Missing disposable PostgreSQL identity'
+    Assert ($script:db -cmatch '^[a-f0-9]{64}$' -and
+        $Database -cin @('holotes_dev','holotes_foundation_test','holotes_identity_test','holotes_banking_test')) 'Missing disposable PostgreSQL identity'
     $guard = "DO 'BEGIN IF current_database() <> ''$Database'' OR current_user <> ''holotes_bootstrap'' OR session_user <> ''holotes_bootstrap'' THEN RAISE EXCEPTION ''Unexpected disposable SQL connection''; END IF; END'"
     Engine @('exec','-e','PGOPTIONS=-c statement_timeout=14000',$script:db,'psql','-XqAt','-h','/var/run/postgresql','-v','ON_ERROR_STOP=1','-U','holotes_bootstrap','-d',$Database,'-c',$guard,'-c',$Query)
 }
@@ -466,17 +485,12 @@ function Set-PublishedPort {
     $env:HOLOTES_HOST_PORT = [string]$number
 }
 function Test-RustPostgres([string]$DbContainer) {
-    Set-CiPhase 'foundation'
     Assert ($DbContainer -ceq $script:db) 'Unexpected integration database container'
-    $owned.Add([ordered]@{ Type = 'database'; Name = 'holotes_foundation_test'; State = 'intent' })
-    Admin-Sql 'CREATE DATABASE holotes_foundation_test OWNER holotes_bootstrap TEMPLATE template0 ALLOW_CONNECTIONS false'
-    Admin-Sql 'REVOKE ALL ON DATABASE holotes_foundation_test FROM PUBLIC; ALTER DATABASE holotes_foundation_test ALLOW_CONNECTIONS true'
-    Db-Sql 'holotes_foundation_test' 'REVOKE ALL ON SCHEMA public FROM PUBLIC; CREATE SCHEMA holotes AUTHORIZATION holotes_migrator; GRANT USAGE ON SCHEMA holotes TO holotes_runtime'
-    Admin-Sql 'GRANT CONNECT ON DATABASE holotes_foundation_test TO holotes_migrator, holotes_runtime'
-    $tests = @('postgres_foundation','paired_session_isolation')
-    if ($TimeZoneCase -eq 'Fresh') { $tests = @('tz_fresh','tz_miss','tz_success','tz_refresh') }
-    if ($TimeZoneCase -eq 'Upgrade') { $tests = @('tz_empty_upgrade') }
-    foreach ($test in $tests) {
+    $seriesFailed = $false
+    foreach ($test in @($postgresResults.Keys)) {
+        Set-CiPhase 'foundation'
+        Assert-PinnedEngine
+        Assert ($DbContainer -ceq (Owned-Container 'db')) 'Unexpected integration database container'
         if ($test -in @('tz_miss','tz_success','tz_refresh')) {
             Compose @('restart','db') -Ms 105000 | Out-Null
             Start-Database
@@ -484,11 +498,19 @@ function Test-RustPostgres([string]$DbContainer) {
         }
         $paired = $test -eq 'paired_session_isolation'
         $dbPort = if ($paired) { 5433 } else { 5432 }
-        # Two fresh clusters on loopback inside the disposable DB container.
-        # Neither the installed application nor the foundation test DB is reused.
-        if ($paired) {
-            Assert-PinnedEngine
-            $startPair = @'
+        if (!$paired -and ($TimeZoneCase -ne 'Fresh' -or $test -eq 'tz_fresh')) {
+            $database = Get-PostgresTestDatabase $test
+            $owned.Add([ordered]@{ Type = 'database'; Name = $database; State = 'intent' })
+            Admin-Sql "CREATE DATABASE $database OWNER holotes_bootstrap TEMPLATE template0 ALLOW_CONNECTIONS false" | Out-Null
+            Admin-Sql "REVOKE ALL ON DATABASE $database FROM PUBLIC; ALTER DATABASE $database ALLOW_CONNECTIONS true" | Out-Null
+            Db-Sql $database 'REVOKE ALL ON SCHEMA public FROM PUBLIC; CREATE SCHEMA holotes AUTHORIZATION holotes_migrator; GRANT USAGE ON SCHEMA holotes TO holotes_runtime' | Out-Null
+            Admin-Sql "GRANT CONNECT ON DATABASE $database TO holotes_migrator, holotes_runtime" | Out-Null
+        }
+        $pairStopFailed = $false
+        try {
+            if ($paired) {
+                # Two fresh loopback clusters inside the disposable DB container.
+                $startPair = @'
 for port in 5433 5434; do
     data="/tmp/paired-$port"
     mkdir -m 700 "$data"
@@ -499,46 +521,55 @@ for port in 5433 5434; do
     psql -X -v ON_ERROR_STOP=1 -d holotes_foundation_test -f /opt/holotes/bootstrap.sql
 done
 '@
-            Engine @('exec','--user','postgres',$DbContainer,'sh','-ec',$startPair.Replace("`r","")) -Ms 90000 | Out-Null
-        }
-        try {
-            $output = Invoke-Probe @('--pull','never','--network',"container:$DbContainer",
+                Engine @('exec','--user','postgres',$DbContainer,'sh','-ec',$startPair.Replace("`r","")) -Ms 90000 -Mutation 'start paired PostgreSQL' -Resource $DbContainer | Out-Null
+            }
+            Assert-PinnedEngine
+            $cargo = @('--pull','never','--network',"container:$DbContainer",
                 '-e',"HOLOTES_TEST_DB_PORT=$dbPort",'-e','HOLOTES_TEST_PEER_PORT=5434','-e','HOLOTES_DB_RUNTIME_PASSWORD','-e','HOLOTES_DB_MIGRATOR_PASSWORD',
-                $VerifyImage,'cargo','test','--offline','--locked','-p','holotes-server','--test','postgres',$test,'--','--exact','--ignored','--nocapture') -Ms 1200000 -FailureName $test
+                $VerifyImage,'cargo','test','--offline','--locked','-p','holotes-server','--test','postgres',$test,'--','--exact','--ignored')
+            if ($BulkCase) {
+                $listed = Invoke-Probe ($cargo + '--list') -Ms 1200000 -Raw
+                $listing = @($listed.stdout -split '\r?\n' | Where-Object { $_ -ne '' })
+                Assert ($listing.Count -eq 2 -and $listing[0] -ceq "${test}: test" -and $listing[1] -ceq '1 test, 0 benchmarks') "Expected exactly one listed ignored Cargo test for $test"
+            }
+            $postgresResults[$test] = @{Status='unknown'}
+            $process = Invoke-Probe ($cargo + '--nocapture') -Ms 1200000 -Allowed @(0,101) -TestName $test -Raw
+            $result = Read-PostgresTestResult $test $process
+            if (!$result -or $result.Status -eq 'failed') {
+                if ($null -eq $script:ciPrimary) {
+                    New-CiPrimary 'cargo' "Cargo test $test" $process $test
+                    if (!$result) { $script:ciPrimary.operation = 'cargo-result-mismatch' }
+                }
+                if (!$result) { throw "Expected one unambiguous Cargo result for $test" }
+                $seriesFailed = $true
+            }
+            $result['DurationMs'] = [Math]::Clamp([long]$process.durationMs, [long]0, [long]86400000)
+            $postgresResults[$test] = $result
+            Write-Output $result.TestLine
+            Write-Output $result.SummaryLine
+            if ($TimeZoneCase -and $result.Status -eq 'passed') {
+                Set-Content -LiteralPath (Join-Path $scratch "$test.log") -Value (Safe-Text $process.stdout)
+            }
         } finally {
             if ($paired) {
                 foreach ($portNumber in 5433,5434) {
-                    Engine @('exec','--user','postgres',$DbContainer,'pg_ctl','-D',"/tmp/paired-$portNumber",'-w','stop') -Ms 35000 | Out-Null
+                    try {
+                        Assert-PinnedEngine
+                        Engine @('exec','--user','postgres',$DbContainer,'pg_ctl','-D',"/tmp/paired-$portNumber",'-w','stop') -Ms 35000 | Out-Null
+                    } catch {
+                        $pairStopFailed = $true
+                        $cleanupErrors.Add("Paired PostgreSQL stop unconfirmed on port $portNumber")
+                    }
                 }
             }
         }
-        if ($output -cnotmatch '(?m)^test result: ok\. 1 passed; 0 failed;') {
-            if ($script:ciPrimary -eq $null) {
-                New-CiPrimary 'cargo' "Cargo test $test" $script:lastResult $test
-                $script:ciPrimary.operation = 'cargo-result-mismatch'
-                $script:ciReport.state = 'invalid-schema'
-                $script:ciReport.status = 'failed'
-            }
-            throw "Expected exactly one successful test for $test"
-        }
-        $testLines = @([regex]::Matches($output, "(?m)^test $([regex]::Escape($test)) \.\.\. ok\s*$"))
-        $summaryLines = @([regex]::Matches($output, '(?m)^test result: ok\. 1 passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out; finished in ([0-9.]+s)$'))
-        if ($testLines.Count -ne 1 -or $summaryLines.Count -ne 1) {
-            if ($script:ciPrimary -eq $null) {
-                New-CiPrimary 'cargo' "Cargo test $test" $script:lastResult $test
-                $script:ciPrimary.operation = 'cargo-result-mismatch'
-                $script:ciReport.state = 'invalid-schema'
-                $script:ciReport.status = 'failed'
-            }
-            throw "Expected one unambiguous Cargo result for $test"
-        }
-        Write-Output $testLines[0].Value
-        Write-Output $summaryLines[0].Value
-        if ($TimeZoneCase) {
-            Set-Content -LiteralPath (Join-Path $scratch "$test.log") -Value (Safe-Text $output)
-        }
-        $script:ciReport = [ordered]@{ state='valid'; status='passed'; selected=1; executed=1; passed=1; failed=0; skipped=0; unexecuted=0; unexecutedIds=@(); lastStarted=$test; extra=0; failures=@() }
+        Assert (!$pairStopFailed) 'Paired PostgreSQL stop failed'
+        Assert-PinnedEngine
+        $remaining = Engine @('ps','--all','--quiet','--filter',"label=$runLabel")
+        Assert (!$remaining) 'PostgreSQL probe removal is unconfirmed'
+        if ($seriesFailed -and $TimeZoneCase) { break }
     }
+    Assert (!$seriesFailed) 'PostgreSQL test series failed'
 }
 function New-TestCertificates {
     $caKey = [Security.Cryptography.RSA]::Create(2048)
@@ -770,7 +801,7 @@ try {
         $script:ciPrimary = [ordered]@{ kind=$kind; id=$null; retry=$null; status=$null; matcher=$null; file=$null; line=$null; column=$null; source=$null; operation=$(if ($script:ciPhase -eq 'health') {'https-probe'} else {$null}); service=$(if ($script:ciPhase -eq 'health') {'server'} elseif ($script:ciPhase -eq 'db-start') {'db'} else {$null}); exit=$null; code=$null; sqlState=$null; health=$script:ciHealth; oomKilled=$null; expectedStatus=$script:ciExpectedStatus; actualStatus=$script:ciActualStatus; test=$null }
         [Console]::Error.WriteLine("$script:ciPhase failed kind=$kind")
     }
-    $script:ciFailurePhase = $script:ciPhase
+    if (!$script:ciFailurePhase) { $script:ciFailurePhase = $script:ciPhase }
     throw
 } finally {
     Set-CiPhase 'cleanup'

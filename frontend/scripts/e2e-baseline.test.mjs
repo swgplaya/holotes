@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 swgplaya
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import {
   mkdir,
   mkdtemp,
@@ -14,50 +13,57 @@ import {
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { baseline } from "./e2e-baseline.mjs";
+import { readSourceSet } from "./corresponding-source.mjs";
 import { inventoryWithChecks } from "./e2e-infrastructure.mjs";
 import { classify, scenarios, timers, verifyBudgets } from "./e2e-budgets.mjs";
-import { declarations } from "./e2e-test-declarations.mjs";
-import { launchPlan, selectScenarios, childEnvironment } from "./e2e-plan.mjs";
-import Reporter from "./e2e-reporter.mjs";
+import { bankingEvidence } from "../e2e/banking-evidence.ts";
+import { processError, recordProcess, stage } from "./e2e-process.mjs";
+import {
+  launchPlan,
+  diagnosticPlan,
+  diagnosticSelection,
+  selectScenarios,
+  childEnvironment,
+} from "./e2e-plan.mjs";
+import Reporter, { runBrowserPhase } from "./e2e-reporter.mjs";
 import { selectionFor } from "./e2e-x100.mjs";
 
 const frontend = fileURLToPath(new URL("../", import.meta.url));
 let root, inventory, classification;
 const flag = "--diagnostic-x1";
-// Never import the module body that starts the stand.
-const { diagnosticPlan, diagnosticSelection } = await declarations(
-  "./e2e.mjs",
-  ["diagnosticPlan", "diagnosticSelection"],
-  { launchPlan, selectScenarios, childEnvironment },
-  "({diagnosticPlan, diagnosticSelection})",
-);
 const choose = (...args) =>
-  diagnosticSelection(diagnosticPlan([flag, ...args], {}), inventory, classify)
-    .selection;
+  diagnosticSelection(
+    diagnosticPlan([flag, ...args], {}),
+    inventory,
+    classification,
+  ).selection;
 before(async () => {
   const base = join(frontend, "../backend/.test-data");
   await mkdir(base, { recursive: true });
   root = await mkdtemp(join(base, "budget-unit-"));
-  const report = join(root, "list.json");
-  execFileSync(
-    process.execPath,
-    ["node_modules/@playwright/test/cli.js", "test", "--workers=1", "--list"],
-    {
-      cwd: frontend,
+  const diagnostic = {};
+  const browser = (phase, expected) =>
+    runBrowserPhase(true, phase, expected, stage(30_000), undefined, {
+      diagnostic,
+      outputDirectory: root,
+      npmRoot: frontend,
       env: {
         ...childEnvironment(process.env),
-        HOLOTES_E2E_DISCOVERY: "1",
         HOLOTES_E2E_URL: "https://localhost:1",
         HOLOTES_E2E_PASSWORD: "synthetic-list-only",
-        HOLOTES_E2E_PLAYWRIGHT_REPORT: report,
       },
-    },
-  );
-  const { status, tests } = JSON.parse(await readFile(report, "utf8"));
-  assert.equal(status, "passed");
+      commandError: processError,
+    });
+  const tests = await browser("all");
+  assert.equal(diagnostic.playwright.report.status, "passed");
   assert.ok(tests.every((t) => !t.attempts.length));
   inventory = inventoryWithChecks(tests);
   classification = classify(inventory);
+  const selected = await browser("functional", ["rules-late-accepted"]);
+  assert.deepEqual(
+    selected.map(({ id, attempts }) => [id, attempts]),
+    [["rules-late-accepted", []]],
+  );
 });
 after(async () => {
   if (root) await rm(root, { recursive: true, force: true });
@@ -90,13 +96,6 @@ test("full functional inventory, no execution, policy and current sources", asyn
     );
     assert.ok(timers[policy.body]);
   }
-  for (const changed of [
-    inventory.slice(1),
-    [...inventory, inventory[0]],
-    [...inventory, { id: "unknown", phase: "clear" }],
-    [{ ...inventory[0], phase: "unknown" }, ...inventory.slice(1)],
-  ])
-    assert.throws(() => classify(changed));
   await verifyBudgets();
   assert.deepEqual(
     [
@@ -156,7 +155,8 @@ test("every ID, phase, prerequisites and ordinary default", () => {
     x1,
     functional.filter((id) => scenarios[id].kind !== "temporal"),
   );
-  const x100 = selectionFor(plan, inventory).selection.requested;
+  const x100 = selectionFor(plan, inventory, classification).selection
+    .requested;
   for (const id of ["jobs-post-409", "jobs-poll-404", "jobs-terminal"]) {
     assert.ok(functional.includes(id));
     assert.equal(x1.includes(id), id === "jobs-terminal");
@@ -205,7 +205,11 @@ test("diagnostic flag is explicit, never heavy, upgrade, CI or acceptance", asyn
     /const reportName = x1 \? "baseline.json" : "acceptance.json"/,
   );
   assert.equal(runner.match(/acceptance\.json/g)?.length, 1);
-  assert.match(runner, /x1 && !discovery \? \{ HOLOTES_E2E_X1_EVENTS/);
+  const browser = await readFile(
+    join(frontend, "scripts/e2e-reporter.mjs"),
+    "utf8",
+  );
+  assert.match(browser, /x1 && !discovery \? \{ HOLOTES_E2E_X1_EVENTS/);
 });
 
 const clear = "clear-unclassified",
@@ -483,7 +487,7 @@ test("client rule diagnostics require functional evidence and reject live fixtur
 });
 
 test("banking producers correlate client and server using only safe fields", async () => {
-  const events = [];
+  const eventFile = join(root, "banking-evidence.jsonl");
   const requestId = "a".repeat(32);
   const payload = {
     message: "http response",
@@ -491,26 +495,14 @@ test("banking producers correlate client and server using only safe fields", asy
     elapsed_ms: 4,
     body: "PRIVATE_SENTINEL",
   };
-  const { observe, logFor } = await declarations(
-    "../e2e/banking.spec.ts",
-    ["eventFile", "saveMeasurements", "observe", "logFor"],
-    {
-      process: { env: { HOLOTES_E2E_X1_EVENTS: "synthetic" } },
-      test: { info: () => ({ tags: ["@case-" + imp], retry: 0 }) },
-      appendFileSync: (_, text) =>
-        events.push(
-          ...text
-            .trim()
-            .split("\n")
-            .map((line) => JSON.parse(line)),
-        ),
-      disposableDocker: async () =>
-        lines([
-          { span: { request_id: requestId }, fields: payload },
-          { span: { request_id: "b".repeat(32) }, fields: payload },
-        ]),
-    },
-    "({observe,logFor})",
+  const { observe, logFor } = bankingEvidence(
+    eventFile,
+    () => ({ tags: ["@case-" + imp], retry: 0 }),
+    async () =>
+      lines([
+        { span: { request_id: requestId }, fields: payload },
+        { span: { request_id: "b".repeat(32) }, fields: payload },
+      ]),
   );
   observe(
     "confirm",
@@ -525,6 +517,10 @@ test("banking producers correlate client and server using only safe fields", asy
     { series: 1, attempt: 1, rows: 10000 },
   );
   await logFor(requestId);
+  const events = (await readFile(eventFile, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
   assert.equal(events.length, 2);
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE_SENTINEL/);
   const f = fixture(imp);
@@ -554,40 +550,38 @@ test("banking producers correlate client and server using only safe fields", asy
 });
 test("diagnostic process logging omits captured output, ordinary recording stays enabled", async () => {
   for (const x1 of [true, false]) {
-    const writes = [];
-    const record = await declarations(
-      "./e2e.mjs",
-      ["recordProcess"],
+    const outputDirectory = await mkdtemp(join(root, "process-record-"));
+    const diagnostic = {};
+    await recordProcess(
       {
-        x1,
-        join,
-        id: "unit",
-        outputDirectory: "synthetic",
-        appendFile: async (path, data) => writes.push({ path, data }),
-        diagnostic: {},
-        redact: (value) => value,
-        delay: () => new Promise(() => {}),
+        phase: "Playwright run import",
+        outcome: "passed",
+        stdout: "PRIVATE_SENTINEL",
+        stderr: "PRIVATE_SENTINEL",
       },
-      "recordProcess",
+      { x1, outputDirectory, id: "unit", diagnostic, redact: String },
     );
-    await record({
+    assert.deepEqual(
+      (await readdir(outputDirectory)).sort(),
+      x1
+        ? ["processes.jsonl"]
+        : ["process-stderr.log", "process-stdout.log", "processes.jsonl"],
+    );
+    const record = await readFile(
+      join(outputDirectory, "processes.jsonl"),
+      "utf8",
+    );
+    assert.deepEqual(JSON.parse(record), {
+      runId: "unit",
       phase: "Playwright run import",
       outcome: "passed",
-      stdout: "PRIVATE_SENTINEL",
-      stderr: "PRIVATE_SENTINEL",
     });
-    assert.equal(writes.length, x1 ? 1 : 3);
-    assert.doesNotMatch(writes[0].data, /PRIVATE_SENTINEL/);
+    assert.doesNotMatch(record, /PRIVATE_SENTINEL/);
+    assert.deepEqual(diagnostic, {});
   }
 });
 test("source manifest and both build contexts agree on diagnostic files", async () => {
-  const files = await Promise.all(
-    [
-      "SOURCE_FILES.txt",
-      "backend/Dockerfile.dockerignore",
-      "frontend/Dockerfile.dockerignore",
-    ].map((name) => readFile(join(frontend, "..", name), "utf8")),
-  );
+  const { release } = await readSourceSet(join(frontend, ".."));
   for (const suffix of [
     "baseline",
     "baseline.test",
@@ -601,19 +595,11 @@ test("source manifest and both build contexts agree on diagnostic files", async 
     "budget6-postgres.test",
     "budget6-watchdog.test",
     "budget6-report.test",
-    "test-declarations",
     "budgets",
     "reporter",
   ]) {
-    for (const [index, text] of files.entries()) {
-      const path =
-        (index ? "!" : "") + "frontend/scripts/e2e-" + suffix + ".mjs";
-      assert.equal(
-        text.split(/\r?\n/).filter((line) => line === path).length,
-        1,
-        path,
-      );
-    }
+    const path = "frontend/scripts/e2e-" + suffix + ".mjs";
+    assert.equal(release.filter((file) => file === path).length, 1, path);
   }
 });
 

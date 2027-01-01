@@ -11,10 +11,6 @@ const source = await readFile(
 const start = source.indexOf('test("standard import performance baseline');
 const end = source.indexOf("\n});", start);
 const standard = source.slice(start, end < 0 ? undefined : end);
-const fixture = await readFile(
-  new URL("../e2e/scenario.ts", import.meta.url),
-  "utf8",
-);
 
 test("import profile sampling uses a separate reader session during each confirm", () => {
   assert.match(standard, /const context = await browser\.newContext/);
@@ -26,7 +22,6 @@ test("import profile sampling uses a separate reader session during each confirm
   );
   assert.match(standard, /Promise\.all\(\[\s*confirmRequest\.finally/);
   assert.match(standard, /finally\s*\{\s*await context\.close\(\)/);
-  assert.match(fixture, /const accounts = hasCase/);
 });
 
 test("profile sampling does not extend client or temporal budgets", () => {

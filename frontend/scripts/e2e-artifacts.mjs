@@ -1,99 +1,35 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { capture, execute, processError, stage } from "./e2e-process.mjs";
-import {
-  lstat,
-  mkdir,
-  readFile,
-  readdir,
-  rename,
-  rm,
-  writeFile,
-} from "node:fs/promises";
-import { dirname, join, relative, sep } from "node:path";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { imageIdPattern } from "./e2e-plan.mjs";
+import {
+  digest,
+  readSourceFile,
+  readSourceSet,
+  ruleJobInputs,
+} from "./corresponding-source.mjs";
 
-const digest = (data) => createHash("sha256").update(data).digest("hex");
 const sha = /^[a-f0-9]{64}$/;
-const overlay = [
-  "backend/infra/Dockerfile.rule-job-test",
-  "backend/infra/Dockerfile.rule-job-test.dockerignore",
-  "backend/infra/compose.e2e.rule-job.yaml",
-];
 const dockerfiles = {
   runtime: "backend/Dockerfile",
   verify: "backend/Dockerfile",
   web: "frontend/Dockerfile",
-  "rule-job": overlay[0],
+  "rule-job": ruleJobInputs[0],
 };
 const inputLabel = "org.holotes.acceptance.inputs";
 const targetLabel = "org.holotes.acceptance.target";
 
-async function safeFile(root, path) {
-  const parts = path.split("/");
-  if (
-    !/^[a-zA-Z0-9._/-]+$/.test(path) ||
-    parts.some((part) => ["", ".", ".."].includes(part))
-  )
-    throw new Error("Invalid acceptance source manifest path");
-  let actual = root;
-  for (const part of parts) {
-    actual = join(actual, part);
-    if ((await lstat(actual)).isSymbolicLink())
-      throw new Error(`Symlink in acceptance source inputs: ${path}`);
-  }
-  if (!(await lstat(actual)).isFile())
-    throw new Error(`Expected source file: ${path}`);
-  return readFile(actual);
-}
-
-async function crateFiles(root, directory) {
-  const files = [];
-  for (const entry of await readdir(directory, { withFileTypes: true })) {
-    const path = join(directory, entry.name);
-    if (entry.isSymbolicLink())
-      throw new Error("Symlink in backend build inputs");
-    if (entry.isDirectory()) files.push(...(await crateFiles(root, path)));
-    else if (entry.isFile())
-      files.push(relative(root, path).split(sep).join("/"));
-    else throw new Error("Unsupported backend build input");
-  }
-  return files;
-}
-
 export async function collectInputs(root, targets, plan, engine) {
-  const manifest = await safeFile(root, "SOURCE_FILES.txt");
-  const release = manifest.toString("utf8").trimEnd().split(/\r?\n/);
-  if (
-    !release.includes("SOURCE_FILES.txt") ||
-    new Set(release).size !== release.length ||
-    overlay.some((file) => release.includes(file))
-  )
-    throw new Error("Invalid release source set");
-  const files = new Map(
-    await Promise.all(
-      release.map(async (path) => [path, await safeFile(root, path)]),
-    ),
-  );
-  if (!files.get("SOURCE_FILES.txt").equals(manifest) || manifest.includes(13))
-    throw new Error(
-      "Release source manifest changed during snapshot or lacks LF line endings",
-    );
-  // Both Linux Dockerfiles consume the explicit release manifest. Check that
-  // the backend COPY of crates has no missing files, including untracked Rust inputs.
-  const extraCrate = (
-    await crateFiles(root, join(root, "backend/crates"))
-  ).find((path) => !files.has(path));
-  if (extraCrate)
-    throw new Error(
-      `Backend input missing from SOURCE_FILES.txt: ${extraCrate}`,
-    );
+  const {
+    files,
+    release,
+    sourceSetId: releaseSourceSet,
+  } = await readSourceSet(root);
   const fileHash = (path) => digest(files.get(path));
-  const releaseSourceSet = digest(
-    release.map((path) => `${fileHash(path)}  ${path}\n`).join(""),
-  );
   const artifacts = {};
   for (const target of targets) {
     const extended = target === "runtime" && plan.baselineX100;
@@ -101,7 +37,18 @@ export async function collectInputs(root, targets, plan, engine) {
       ? "backend/infra/Dockerfile.baseline"
       : dockerfiles[target];
     if (target === "rule-job") {
-      for (const path of overlay) files.set(path, await safeFile(root, path));
+      for (const path of ruleJobInputs) {
+        files.set(
+          path,
+          await readSourceFile(root, path).catch((error) => {
+            if (error.code !== "ENOENT") throw error;
+            throw new Error(
+              `Missing internal rule-job input ${path}; use a full checkout`,
+              { cause: error },
+            );
+          }),
+        );
+      }
     }
     const paths =
       target === "rule-job"
@@ -114,7 +61,7 @@ export async function collectInputs(root, targets, plan, engine) {
                 ) ||
                 /^locales\/ru\/(cli|frontend)\.ftl$/.test(path),
             ),
-            ...overlay,
+            ...ruleJobInputs,
           ].sort()
         : release;
     if (
@@ -169,7 +116,7 @@ export async function collectInputs(root, targets, plan, engine) {
               releaseSourceSet: undefined,
               files: Object.fromEntries(
                 paths
-                  .filter((path) => path !== overlay[2])
+                  .filter((path) => path !== ruleJobInputs[2])
                   .map((path) => [path, fileHash(path)]),
               ),
             }
@@ -389,6 +336,47 @@ export async function prepareArtifact(
   return { state: "built", id, key };
 }
 
+async function probeSourceArchive(
+  target,
+  image,
+  archive,
+  script,
+  snapshot,
+  probe,
+) {
+  // Historical images have only their own recorded source set and immutable ID.
+  if (target === "previous") return probe(image, script);
+  const { paths } = snapshot.artifacts[target];
+  // Tar writes file bytes in archive order. Split that stream at the listed
+  // sizes to hash entries separately without unpacking to the filesystem.
+  // Byte-counted reads keep the next entry in the pipe, even on BusyBox.
+  const output = await probe(
+    image,
+    `archive=${archive}
+tar -tzf "$archive"
+entries=$(LC_ALL=C tar -tvzf "$archive")
+sizes=$(printf '%s\\n' "$entries" | awk '$1 !~ /^-/ || $3 !~ /^[0-9]+$/ {exit 1} {print $3}')
+{ tar -xOzf "$archive" -T - && printf '%s\\n' complete; } | {
+  for size in $sizes; do
+    dd bs=64K iflag=count_bytes,fullblock count="$size" status=none | sha256sum
+  done
+  IFS= read -r end
+  [ "$end" = complete ]
+  [ "$(wc -c)" -eq 0 ]
+}
+${script}`,
+    [],
+    { input: paths.join("\n") + "\n" },
+  );
+  const ledger = paths
+    .map((file) => `${digest(snapshot.files.get(file))}  -\n`)
+    .join("");
+  const prefix = paths.join("\n") + "\n" + ledger;
+  if (!output.startsWith(prefix))
+    throw new Error(`Unconfirmed ${target} archive contents`);
+  return output.slice(prefix.length);
+}
+
 export async function verifyArtifactFiles(
   target,
   image,
@@ -414,15 +402,25 @@ export async function verifyArtifactFiles(
     return { executableSha256 };
   }
   if (target === "verify") {
-    const output = await probe(
+    const output = await probeSourceArchive(
+      target,
       image,
+      "/tmp/holotes-corresponding-source.tar.gz",
       "cat /tmp/holotes-source-set.sha256; sha256sum /tmp/holotes-corresponding-source.tar.gz; rustc --version",
+      snapshot,
+      probe,
     );
     const [set, archive, toolchain] = output.split(/\r?\n/);
+    const channel = snapshot.files
+      .get("backend/rust-toolchain.toml")
+      .toString("utf8")
+      .match(/^channel\s*=\s*"(\d+\.\d+\.\d+)"\s*$/m)?.[1];
     if (
       set !== snapshot.releaseSourceSet ||
       !sha.test(archive?.split(" ")[0] ?? "") ||
-      !/^rustc \d+\.\d+\.\d+ [\w ().-]+$/.test(toolchain ?? "")
+      !channel ||
+      !/^rustc \d+\.\d+\.\d+ [\w ().-]+$/.test(toolchain ?? "") ||
+      toolchain.split(" ")[1] !== channel
     )
       throw new Error("Verify image source set or toolchain mismatch");
     return { sourceSetId: set, sourceSha256: archive.split(" ")[0], toolchain };
@@ -439,9 +437,13 @@ export async function verifyArtifactFiles(
           "/usr/share/doc/holotes/holotes-corresponding-source.tar.gz",
           "/usr/local/bin/holotes-server",
         ];
-  const output = await probe(
+  const output = await probeSourceArchive(
+    target,
     image,
+    archive,
     `sha256sum ${archive} ${build}${target === "web" ? " /usr/bin/caddy" : ""}; cat ${metadata}`,
+    snapshot,
+    probe,
   );
   const lines = output.split(/\r?\n/);
   const sourceSha256 = lines.shift()?.split(" ")[0];

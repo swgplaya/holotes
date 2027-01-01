@@ -11,8 +11,12 @@ import { localEngine, assertEngine } from "./e2e-platform.mjs";
 import { capture, stage } from "./e2e-process.mjs";
 import { childEnvironment } from "./e2e-plan.mjs";
 import { prepareSqlEngine } from "./e2e-sql-engine.mjs";
-import { declarations } from "./e2e-test-declarations.mjs";
-import { ControlConflict } from "./e2e-control.mjs";
+import { assertNoClients, sqlCommand } from "./e2e-postgres.mjs";
+import {
+  ControlConflict,
+  drainScenarioSql,
+  scenarioSql,
+} from "./e2e-control.mjs";
 
 test(
   "LOAD.4 local " +
@@ -190,34 +194,22 @@ test(
     };
     const origin = "https://example.test";
     const states = [];
-    const { scenarioSql, sqlCommand, assertNoClients, drainScenarioSql } =
-      await declarations(
-        "./e2e.mjs",
-        [
-          "scenarioSql",
-          "drainScenarioSql",
-          "sqlCommand",
-          "assertNoClients",
-          "knownDatabase",
-          "cloneName",
-          "standDatabase",
-          "template",
-          "observerRole",
-        ],
-        {
-          id,
-          engine,
-          dbContainer: db,
-          origin,
-          sqlEngine,
-          ControlConflict,
-          ownership: { set: (name, state) => states.push([name, state]) },
-          boundedSql: (_budget, target, sql) => admin(sql, target),
-        },
-        "({scenarioSql,sqlCommand,assertNoClients,drainScenarioSql})",
-      );
+    const connection = {
+      id,
+      engine,
+      currentDbContainer: () => db,
+      origin,
+      sqlEngine,
+    };
+    const ownership = { set: (name, state) => states.push([name, state]) };
+    const boundedSql = (_budget, target, sql) => admin(sql, target);
     const query = (statement, budget = stage(55000)) =>
-      scenarioSql(owner, { handle: { ...handle }, statement }, budget);
+      scenarioSql(
+        owner,
+        { handle: { ...handle }, statement },
+        budget,
+        connection,
+      );
     const pids = await Promise.all([
       query("SELECT pg_backend_pid()"),
       query("SELECT pg_backend_pid()"),
@@ -299,9 +291,9 @@ test(
         )) === "0",
       cleanup,
     );
-    await assertNoClients(cleanup, database);
+    await assertNoClients(id, boundedSql, cleanup, database);
     try {
-      await drainScenarioSql(owner, cleanup);
+      await drainScenarioSql(owner, cleanup, { sqlEngine, ownership });
     } catch (error) {
       assert.match(error.message, /Scenario SQL cleanup incomplete/);
       assert.deepEqual(states, [[database, "incomplete"]]);
@@ -324,7 +316,7 @@ test(
       ),
       marker,
     );
-    await assertNoClients(cleanup, database);
+    await assertNoClients(id, boundedSql, cleanup, database);
     await admin("DROP DATABASE " + database);
     assert.equal(
       await admin(

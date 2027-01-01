@@ -4,16 +4,14 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { readFile, unlink } from "node:fs/promises";
+import { appendFile, readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 
 const windows = process.platform === "win32";
-const launcherSource = windows
-  ? readFileSync(new URL("./e2e-process-win.ps1", import.meta.url), "utf8")
-  : "";
 const encode = (script) => Buffer.from(script, "utf16le").toString("base64");
-const launcher = encode(launcherSource);
+let launcherSource;
 let cache;
 const reapMs = 1000;
 const digestPattern = /^[A-Za-z0-9+/]{43}=$/;
@@ -103,7 +101,14 @@ export function processError(result) {
   );
 }
 
-export async function execute(executable, args, options, budget, phase) {
+export async function execute(
+  executable,
+  args,
+  options,
+  budget,
+  phase,
+  spawnProcess = spawn,
+) {
   budget.signal.throwIfAborted();
   const {
     env = process.env,
@@ -128,6 +133,11 @@ export async function execute(executable, args, options, budget, phase) {
     capStartMs: remaining(budget.capDeadline, started),
     budgetStartMs: remaining(budget.deadline, started),
   };
+  if (windows)
+    launcherSource ??= readFileSync(
+      new URL("./e2e-process-win.ps1", import.meta.url),
+      "utf8",
+    );
   const command = windows
     ? [
         join(
@@ -145,7 +155,7 @@ export async function execute(executable, args, options, budget, phase) {
           "-NoProfile",
           "-NonInteractive",
           "-EncodedCommand",
-          prepare ? encode(acl + "\n" + launcherSource) : launcher,
+          encode(prepare ? acl + "\n" + launcherSource : launcherSource),
         ],
         {
           ...env,
@@ -163,7 +173,7 @@ export async function execute(executable, args, options, budget, phase) {
   if (windows && joinedGroup) delete command[2].HOLOTES_E2E_JOB_PIN;
   if (performance.now() >= budget.deadline)
     throw new DOMException("Deadline elapsed before spawn", "TimeoutError");
-  const child = spawn(command[0], command[1], {
+  const child = spawnProcess(command[0], command[1], {
     ...spawnOptions,
     env: command[2],
     windowsHide: true,
@@ -350,4 +360,48 @@ export async function capture(
   );
   if (result.outcome !== "passed") throw processError(result);
   return result.stdout.trim();
+}
+
+export async function recordProcess(
+  { stdout, stderr, ...result },
+  { x1, id, outputDirectory, diagnostic, redact },
+) {
+  const entries = [
+    appendFile(
+      join(outputDirectory, "processes.jsonl"),
+      JSON.stringify({ runId: id, ...result }) + "\n",
+      { mode: 0o600 },
+    ),
+  ];
+  if (
+    !x1 &&
+    result.phase !== "Playwright run jobs" &&
+    (result.outcome !== "passed" ||
+      /^build |^Playwright run/.test(result.phase) ||
+      stderr) &&
+    !/config|engine info|artifact image/i.test(result.phase)
+  ) {
+    for (const [stream, value] of Object.entries({ stdout, stderr })) {
+      if (value)
+        entries.push(
+          appendFile(
+            join(outputDirectory, `process-${stream}.log`),
+            `[${result.phase}]\n${redact(value)}\n`,
+            { mode: 0o600 },
+          ),
+        );
+    }
+  }
+  const timer = new AbortController();
+  try {
+    const saved = await Promise.race([
+      Promise.allSettled(entries).then((written) =>
+        written.every((entry) => entry.status === "fulfilled"),
+      ),
+      delay(1500, false, { signal: timer.signal, ref: false }),
+    ]);
+    if (!saved) diagnostic.processLogWriteFailed = true;
+  } finally {
+    timer.abort();
+  }
 }

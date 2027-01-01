@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createContext, runInNewContext, Script } from "node:vm";
+import { runInNewContext } from "node:vm";
 import {
   cp,
   lstat,
@@ -20,10 +20,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import ts from "typescript";
-import AcceptanceReporter from "./e2e-reporter.mjs";
+import { requiredTestEvents } from "./ci-node-tests.mjs";
+import AcceptanceReporter, { runBrowserPhase } from "./e2e-reporter.mjs";
+import { ci9Fixtures, scenarioFixtures } from "../e2e/scenario.ts";
+import { createScenarioLifecycle } from "./e2e-control.mjs";
+import { waitReady } from "./e2e-platform.mjs";
 import {
-  extractPreparedArtifact,
   finalizePublicDiagnostics,
   formatDiagnosticSummary,
   observedFailureIds,
@@ -31,6 +33,8 @@ import {
   projectDiagnostic,
   projectFailure,
   readSourceSetId,
+  savePublicDiagnostic,
+  writeArtifactResult,
   validObservation,
   validateDiagnostic,
   writeDiagnostic,
@@ -53,25 +57,17 @@ const id = "case-fixture-01";
 const sourceFile = "frontend/e2e/rules.spec.ts";
 
 async function observeR3(id, exercise, status = "failed") {
-  const source = await readFile(join(root, "frontend/e2e/scenario.ts"), "utf8");
-  const fixture = source
-    .split("ci9Observation: [")[1]
-    .split("scenarioOwner: [")[0];
-  const { outputText } = ts.transpileModule(
-    `({ci9Observation: [${fixture}}).ci9Observation[0]`,
-    {
-      compilerOptions: { target: ts.ScriptTarget.ES2022 },
-    },
-  );
-  const run = new Script(outputText).runInNewContext({
-    Buffer,
-    URL,
-    performance,
-    process: { env: { GITHUB_ACTIONS: "true" } },
-    ci9Capture: new WeakMap(),
-    ci9Mark: new WeakMap(),
-    ci9ExpectedProfile: new WeakMap(),
-  });
+  const previous = process.env.GITHUB_ACTIONS;
+  process.env.GITHUB_ACTIONS = "true";
+  try {
+    return await observeFixture(id, exercise, status);
+  } finally {
+    if (previous === undefined) delete process.env.GITHUB_ACTIONS;
+    else process.env.GITHUB_ACTIONS = previous;
+  }
+}
+
+async function observeFixture(id, exercise, status) {
   const listeners = {};
   const page = {
     context: () => context,
@@ -92,7 +88,7 @@ async function observeR3(id, exercise, status = "failed") {
   };
   let result;
   const browser = { on() {}, off() {} };
-  await run(
+  await ci9Fixtures.ci9Observation[0](
     { browser, context },
     () => exercise(bindings, listeners, initScript),
     {
@@ -387,130 +383,11 @@ test("CI9 R3 observation phase matches failure ID", () => {
   assert.deepEqual(accepted, []);
 });
 
-function workflowSteps(source) {
-  const lines = source.replaceAll("\r\n", "\n").split("\n");
-  const jobs = lines.flatMap((line, index) =>
-    line === "  linux-integration:" ? [index] : [],
-  );
-  assert.equal(jobs.length, 1, "workflow linux-integration job must be unique");
-  const jobEnd = lines.findIndex(
-    (line, index) => index > jobs[0] && /^  [A-Za-z0-9_-]+:\s*$/.test(line),
-  );
-  const jobLines = lines.slice(jobs[0], jobEnd === -1 ? lines.length : jobEnd);
-  const stepsHeaders = jobLines.flatMap((line, index) =>
-    index > 0 && line === "    steps:" ? [index + jobs[0]] : [],
-  );
-  assert.equal(stepsHeaders.length, 1, "workflow steps list must be unique");
-  const result = [];
-  let current;
-  for (const line of lines.slice(stepsHeaders[0] + 1)) {
-    if (/^ {6}- /.test(line)) {
-      current = { lines: [line] };
-      result.push(current);
-    } else if (current && (/^ {8}/.test(line) || line === "")) {
-      current.lines.push(line);
-    } else if (current) {
-      break;
-    } else if (line.trim()) {
-      break;
-    }
-  }
-  assert.ok(result.length, "workflow steps list is empty");
-  return result.map((step) => {
-    const fields = [];
-    const first = step.lines[0].match(
-      /^      - ([A-Za-z0-9_-]+):(?:\s*(.*))?$/,
-    );
-    assert.ok(first, "unsupported first workflow step field");
-    fields.push({ key: first[1], value: first[2] ?? "", indent: 8 });
-    for (const line of step.lines.slice(1)) {
-      const field = line.match(/^        ([A-Za-z0-9_-]+):(?:\s*(.*))?$/);
-      if (field)
-        fields.push({ key: field[1], value: field[2] ?? "", indent: 8 });
-    }
-    return { lines: step.lines, fields };
-  });
-}
-
-function workflowStep(source, stepName) {
-  const matches = workflowSteps(source).filter((step) => {
-    const names = step.fields.filter((field) => field.key === "name");
-    assert.ok(
-      names.length <= 1,
-      `workflow step has ambiguous name: ${stepName}`,
-    );
-    return names.length === 1 && names[0].value === stepName;
-  });
-  assert.equal(
-    matches.length,
-    1,
-    `workflow step missing or repeated: ${stepName}`,
-  );
-  return matches[0];
-}
-
-function workflowRunBlock(source, stepName) {
-  const step = workflowStep(source, stepName);
-  const runs = step.fields.filter((field) => field.key === "run");
-  assert.equal(
-    runs.length,
-    1,
-    `workflow run block must be unique: ${stepName}`,
-  );
-  assert.equal(
-    runs[0].value,
-    "|",
-    `unsupported workflow run block: ${stepName}`,
-  );
-  const runLine = step.lines.findIndex((line) =>
-    /^        run: \|\s*$/.test(line),
-  );
-  assert.notEqual(runLine, -1, `workflow run block missing: ${stepName}`);
-  const body = [];
-  for (const line of step.lines.slice(runLine + 1)) {
-    if (line && !/^ {10}/.test(line)) break;
-    if (line && !line.startsWith("          "))
-      assert.fail(
-        `workflow run body dedented before its block boundary: ${stepName}`,
-      );
-    body.push(line ? line.slice(10) : "");
-  }
-  assert.ok(
-    body.some((line) => line.trim()),
-    `workflow run body is empty: ${stepName}`,
-  );
-  return `${body.join("\n").replace(/\n+$/, "")}\n`;
-}
-
-function workflowField(step, key) {
-  const fields = step.fields.filter((field) => field.key === key);
-  assert.equal(fields.length, 1, `workflow field must be unique: ${key}`);
-  return fields[0].value;
-}
-
-function runnerFunction(source, functionName) {
-  const file = ts.createSourceFile(
-    "e2e.mjs",
-    source,
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.JS,
-  );
-  const declarations = file.statements.filter(
-    (statement) =>
-      ts.isFunctionDeclaration(statement) &&
-      statement.name?.text === functionName,
-  );
-  assert.equal(
-    declarations.length,
-    1,
-    `runner function must be unique: ${functionName}`,
-  );
-  return source.slice(declarations[0].pos, declarations[0].end);
+function journalLines(...events) {
+  return events.map((event) => JSON.stringify(event) + "\n").join("");
 }
 
 async function exerciseRunnerBrowser({
-  source,
   report,
   discovery = true,
   phase = "functional",
@@ -518,6 +395,7 @@ async function exerciseRunnerBrowser({
   outcome = "passed",
   sidecar = null,
   savePublic = false,
+  runProcess,
 }) {
   const outputDirectory = await mkdtemp(
     join(tmpdir(), "holotes-runner-contract-"),
@@ -528,10 +406,11 @@ async function exerciseRunnerBrowser({
     results: {},
   };
   const mockExecute = async (_executable, _command, options) => {
-    await writeFile(
-      options.env.HOLOTES_E2E_PLAYWRIGHT_REPORT,
-      JSON.stringify(report),
-    );
+    if (report !== undefined)
+      await writeFile(
+        options.env.HOLOTES_E2E_PLAYWRIGHT_REPORT,
+        JSON.stringify(report),
+      );
     if (sidecar !== null)
       await writeFile(options.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS, sidecar);
     return {
@@ -543,65 +422,46 @@ async function exerciseRunnerBrowser({
       firstFailure: outcome === "timeout" ? "timeout" : null,
     };
   };
-  const context = createContext({
-    diagnostic: localDiagnostic,
-    extended: undefined,
-    join,
-    outputDirectory,
-    expected,
-    phase,
-    process,
-    npmRoot: join(root, "frontend"),
-    env: {},
-    launcherEnvironment: () => ({}),
-    x1: false,
-    eventFile: null,
-    selection: null,
-    parent: null,
-    execute: mockExecute,
-    stage: () => ({}),
-    recordProcess: () => {},
-    readFile,
-    lstat,
-    projectDiagnostic,
-    observedFailureIds,
-    validObservation,
-    formatDiagnosticSummary,
-    describeError: (error) => error?.message ?? String(error),
-    commandError: () => new Error("synthetic child failure"),
-    id: "abcdef123456",
-  });
   try {
-    const browser = new Script(
-      `(${runnerFunction(source, "browser")})`,
-    ).runInContext(context);
     try {
       return {
-        tests: await browser(discovery, phase, expected, {}),
+        tests: await runBrowserPhase(
+          discovery,
+          phase,
+          expected,
+          stage(5000),
+          undefined,
+          {
+            diagnostic: localDiagnostic,
+            id: "abcdef123456",
+            outputDirectory,
+            npmRoot: join(root, "frontend"),
+            env: {},
+            runProcess: runProcess ?? mockExecute,
+            recordProcess: () => {},
+            commandError: () => new Error("synthetic child failure"),
+          },
+        ),
         diagnostic: localDiagnostic,
       };
     } catch (error) {
       if (savePublic) {
-        Object.assign(context, {
+        localDiagnostic.cleanup =
+          savePublic === "cleanup-failed" ? "failed" : undefined;
+        await savePublicDiagnostic({
           failure: error,
-          publicDiagnosticName: () => "e2e",
-          process: {
-            env: {},
-            version: process.version,
-            platform: process.platform,
-            arch: process.arch,
-          },
+          diagnostic: localDiagnostic,
+          id: "abcdef123456",
+          outputDirectory,
           ownership: { unresolved: () => [] },
-          finalCleanupErrors: [],
+          finalCleanupErrors:
+            savePublic === "cleanup-failed"
+              ? [new Error("synthetic cleanup failure")]
+              : [],
           standAttempted: false,
-          runtimeImage: null,
-          webImage: null,
           plan: {},
-          writeDiagnostic,
+          environment: {},
         });
-        await new Script(
-          `(${runnerFunction(source, "savePublicDiagnostic")})()`,
-        ).runInContext(context);
         const saved = JSON.parse(
           await readFile(join(outputDirectory, "diagnostics-v1.json"), "utf8"),
         );
@@ -611,84 +471,6 @@ async function exerciseRunnerBrowser({
     }
   } finally {
     await rm(outputDirectory, { recursive: true, force: true });
-  }
-}
-
-function gitBashPath(path) {
-  const normalized = path.replaceAll("\\", "/");
-  const drive = normalized.match(/^([A-Za-z]):\/(.*)$/);
-  return drive ? `/${drive[1].toLowerCase()}/${drive[2]}` : normalized;
-}
-
-async function runWorkflowBlock(source, stepName, directory, extra = {}) {
-  const bash =
-    process.platform === "win32" ? "C:/Program Files/Git/bin/bash.exe" : "bash";
-  const {
-    prefix = "",
-    outputFile = join(directory, "github-output"),
-    ...extraEnv
-  } = extra;
-  const step = workflowStep(source, stepName);
-  assert.equal(
-    workflowField(step, "shell"),
-    "bash",
-    `${stepName} must use Bash`,
-  );
-  const workflowEnv = {};
-  const artifactIds = {
-    verify: `sha256:b${"a".repeat(63)}`,
-    runtime: `sha256:c${"a".repeat(63)}`,
-  };
-  for (const line of step.lines) {
-    const item = line.match(
-      /^          ([A-Z][A-Z0-9_]*): \$\{\{ steps\.artifacts\.outputs\.(verify|runtime) \}\}$/,
-    );
-    if (!item) continue;
-    workflowEnv[item[1]] = artifactIds[item[2]];
-  }
-  const workingDirectories = step.fields.filter(
-    (field) => field.key === "working-directory",
-  );
-  assert.ok(
-    workingDirectories.length <= 1,
-    `${stepName} has ambiguous working-directory`,
-  );
-  const workingDirectory = workingDirectories[0]?.value || ".";
-  assert.ok(
-    !workingDirectory.split(/[\\/]/).includes(".."),
-    "workflow working-directory escapes repository",
-  );
-  const cwd = join(root, workingDirectory);
-  assert.ok(
-    (await lstat(cwd)).isDirectory(),
-    `workflow working-directory missing: ${workingDirectory}`,
-  );
-  const script = `${prefix}\n${workflowRunBlock(source, stepName)}`;
-  return run(
-    bash,
-    ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
-    {
-      cwd,
-      windowsHide: true,
-      timeout: 15_000,
-      env: {
-        ...process.env,
-        RUNNER_TEMP: gitBashPath(directory),
-        GITHUB_OUTPUT: gitBashPath(outputFile),
-        ...workflowEnv,
-        ...extraEnv,
-      },
-    },
-  );
-}
-
-async function runWorkflowFailure(source, stepName, directory, extra = {}) {
-  try {
-    await runWorkflowBlock(source, stepName, directory, extra);
-    assert.fail(`${stepName} unexpectedly succeeded`);
-  } catch (error) {
-    if (error.code === "ERR_ASSERTION") throw error;
-    return error;
   }
 }
 
@@ -767,51 +549,6 @@ async function cli(args, options = {}) {
   });
 }
 
-test("C1: artifact parser accepts the exact formatter matrix and rejects ambiguity", async (t) => {
-  const directory = await tempDir(t);
-  for (const target of ["verify", "runtime"]) {
-    for (const state of ["built", "available"]) {
-      for (const newline of ["\n", "\r\n"]) {
-        const path = join(
-          directory,
-          `${target}-${state}-${newline.length}.log`,
-        );
-        await writeFile(
-          path,
-          `prepare output${newline}Artifact ${target} ${digest} (${state})${newline}`,
-        );
-        assert.equal(await extractPreparedArtifact(path, target), digest);
-        const result = await cli(["--extract-artifact", path, target]);
-        assert.equal(result.stdout, `${digest}\n`);
-        assert.equal(result.stderr, "");
-      }
-    }
-  }
-  const invalidRecords = [
-    `Artifact verify ${digest} (built)\nArtifact verify ${digest} (built)\n`,
-    `Artifact runtime ${digest} (built)\n`,
-    `Artifact verify ${"x".repeat(64)} (built)\n`,
-    `Artifact verify ${digest} built\n`,
-    `Artifact verify ${digest} (built) trailing\n`,
-    `Artifact verify ${digest} (built)\n::error file=bad\n`,
-    `Artifact verify ${digest} (built)\nArtifact runtime ${digest} (built)\n`,
-  ];
-  for (const [index, contents] of invalidRecords.entries()) {
-    const path = join(directory, `invalid-${index}.log`);
-    await writeFile(path, contents);
-    await assert.rejects(
-      extractPreparedArtifact(path, "verify"),
-      undefined,
-      `malformed artifact fixture ${index}`,
-    );
-    await assert.rejects(
-      cli(["--extract-artifact", path, "verify"]),
-      undefined,
-      `malformed artifact CLI fixture ${index}`,
-    );
-  }
-});
-
 test("C1: nested verify-artifact cannot overwrite the prepare record", async (t) => {
   const directory = await tempDir(t);
   const target = join(directory, "verify.json");
@@ -849,44 +586,44 @@ test("C1: nested verify-artifact cannot overwrite the prepare record", async (t)
   await assert.rejects(cli(["--source-set-id", target, "runtime"]));
 });
 
+const successfulVerify = diagnostic({
+  stage: "verify",
+  status: "passed",
+  phase: "prepare",
+  primary: null,
+  process: {
+    outcome: "passed",
+    code: 0,
+    signal: null,
+    durationMs: 1,
+    closed: true,
+    firstFailure: null,
+    interruption: null,
+  },
+  cleanup: {
+    status: "not-run",
+    confirmed: false,
+    remaining: null,
+    unknownOperations: 0,
+    errors: [],
+  },
+});
+const successfulVerifyJson = `${JSON.stringify(successfulVerify)}\n`;
+const finishedStageJson = '{"state":"finished","exit":0}\n';
+
 test("C2/C3: finalizer CLI accepts the workflow stage manifest", async (t) => {
   const directory = await tempDir(t);
   const incoming = join(directory, "public");
   const output = join(directory, "upload");
   const stages = join(directory, "stages");
   await Promise.all([mkdir(incoming), mkdir(stages)]);
-  const verify = diagnostic({
-    stage: "verify",
-    status: "passed",
-    phase: "prepare",
-    primary: null,
-    process: {
-      outcome: "passed",
-      code: 0,
-      signal: null,
-      durationMs: 1,
-      closed: true,
-      firstFailure: null,
-      interruption: null,
-    },
-    cleanup: {
-      status: "not-run",
-      confirmed: false,
-      remaining: null,
-      unknownOperations: 0,
-      errors: [],
-    },
-  });
-  await writeFile(join(incoming, "verify.json"), `${JSON.stringify(verify)}\n`);
-  await writeFile(
-    join(stages, "verify.json"),
-    '{"state":"finished","exit":0}\n',
-  );
+  await writeFile(join(incoming, "verify.json"), successfulVerifyJson);
+  await writeFile(join(stages, "verify.json"), finishedStageJson);
   const result = await cli(["--finalize", incoming, output, stages]);
   assert.equal(result.stderr, "");
   assert.equal(
     await readFile(join(output, "verify.json"), "utf8"),
-    `${JSON.stringify(validateDiagnostic(verify))}\n`,
+    `${JSON.stringify(validateDiagnostic(successfulVerify))}\n`,
   );
 });
 
@@ -896,37 +633,12 @@ test("C2/C3/A6: finalization failure preserves independently valid neighbors", a
   const output = join(directory, "upload");
   const stages = join(directory, "stages");
   await Promise.all([mkdir(incoming), mkdir(stages)]);
-  const valid = diagnostic({
-    stage: "verify",
-    status: "passed",
-    phase: "prepare",
-    primary: null,
-    process: {
-      outcome: "passed",
-      code: 0,
-      signal: null,
-      durationMs: 1,
-      closed: true,
-      firstFailure: null,
-      interruption: null,
-    },
-    cleanup: {
-      status: "not-run",
-      confirmed: false,
-      remaining: null,
-      unknownOperations: 0,
-      errors: [],
-    },
-  });
-  await writeFile(join(incoming, "verify.json"), `${JSON.stringify(valid)}\n`);
+  await writeFile(join(incoming, "verify.json"), successfulVerifyJson);
   await writeFile(
     join(incoming, "runtime.json"),
     '{"schema":1,"stage":"runtime","unexpected":true}\n',
   );
-  await writeFile(
-    join(stages, "verify.json"),
-    '{"state":"finished","exit":0}\n',
-  );
+  await writeFile(join(stages, "verify.json"), finishedStageJson);
   await writeFile(
     join(stages, "runtime.json"),
     '{"state":"finished","exit":1}\n',
@@ -934,11 +646,9 @@ test("C2/C3/A6: finalization failure preserves independently valid neighbors", a
   await assert.rejects(
     finalizePublicDiagnostics(incoming, output, false, stages),
   );
-  const validNeighborPath = join(output, "verify.json");
-  await assert.doesNotReject(lstat(validNeighborPath));
   assert.deepEqual(
-    JSON.parse(await readFile(validNeighborPath, "utf8")),
-    valid,
+    JSON.parse(await readFile(join(output, "verify.json"), "utf8")),
+    successfulVerify,
   );
   await assert.rejects(lstat(join(output, "runtime.json")), { code: "ENOENT" });
 });
@@ -949,40 +659,15 @@ test("C3: unstarted stages may be absent; unexpected stage files are rejected", 
   const output = join(directory, "upload");
   const stages = join(directory, "stages");
   await Promise.all([mkdir(incoming), mkdir(stages)]);
-  const valid = diagnostic({
-    stage: "verify",
-    status: "passed",
-    phase: "prepare",
-    primary: null,
-    process: {
-      outcome: "passed",
-      code: 0,
-      signal: null,
-      durationMs: 1,
-      closed: true,
-      firstFailure: null,
-      interruption: null,
-    },
-    cleanup: {
-      status: "not-run",
-      confirmed: false,
-      remaining: null,
-      unknownOperations: 0,
-      errors: [],
-    },
-  });
-  await writeFile(join(incoming, "verify.json"), `${JSON.stringify(valid)}\n`);
-  await writeFile(
-    join(stages, "verify.json"),
-    '{"state":"finished","exit":0}\n',
-  );
+  await writeFile(join(incoming, "verify.json"), successfulVerifyJson);
+  await writeFile(join(stages, "verify.json"), finishedStageJson);
   assert.equal(
     await finalizePublicDiagnostics(incoming, output, false, stages),
     1,
   );
   assert.deepEqual(
     JSON.parse(await readFile(join(output, "verify.json"), "utf8")),
-    valid,
+    successfulVerify,
   );
   const stray = join(incoming, "e2e.json");
   await writeFile(stray, JSON.stringify(diagnostic({ stage: "e2e" })));
@@ -996,147 +681,11 @@ test("C3: unstarted stages may be absent; unexpected stage files are rejected", 
   );
 });
 
-test("C2/C3/C4: workflow step parser respects job and step boundaries", () => {
-  const first = [
-    "jobs:",
-    "  linux-integration:",
-    "    steps:",
-    "      - working-directory: frontend",
-    "        name: Playwright over isolated HTTPS",
-    "        shell: bash",
-    "        run: |",
-    "          printf 'line one\\n'",
-    "          if true; then",
-    "            printf 'nested\\n'",
-    "          fi",
-    "        env:",
-    "          VALUE: synthetic",
-    "      - run: |",
-    "          printf 'neighbor\\n'",
-    "      - name: Upload diagnostics",
-    "        with:",
-    "          name: Nested decoy",
-    "          path: |",
-    "            one.json",
-    "      - name: Next job step",
-    "        run: |",
-    "          printf 'after upload\\n'",
-    "        uses: actions/example@v1",
-    "  frontend:",
-    "    steps:",
-    "      - name: Playwright over isolated HTTPS",
-    "        run: |",
-    "          printf 'wrong job\\n'",
-  ].join("\r\n");
-  assert.equal(
-    workflowRunBlock(first, "Playwright over isolated HTTPS"),
-    "printf 'line one\\n'\nif true; then\n  printf 'nested\\n'\nfi\n",
-  );
-  const upload = workflowStep(first, "Upload diagnostics");
-  assert.equal(workflowField(upload, "name"), "Upload diagnostics");
-  assert.throws(
-    () => workflowRunBlock(first, "Upload diagnostics"),
-    /run block must be unique/,
-  );
-  assert.throws(
-    () =>
-      workflowStep(
-        first.replace(
-          "        name: Playwright over isolated HTTPS",
-          "        name: Playwright over isolated HTTPS\r\n      - name: Playwright over isolated HTTPS\r\n        run: |\r\n          printf 'duplicate\\n'",
-        ),
-        "Playwright over isolated HTTPS",
-      ),
-    /missing or repeated/,
-  );
-  assert.throws(
-    () =>
-      workflowStep(
-        first.replace(
-          "        name: Playwright over isolated HTTPS",
-          "        with:\r\n          name: Playwright over isolated HTTPS",
-        ),
-        "Playwright over isolated HTTPS",
-      ),
-    /missing or repeated/,
-  );
-  assert.throws(
-    () =>
-      workflowRunBlock(
-        first.replace(
-          "        run: |\r\n          printf 'line one\\n'",
-          "        run: |\r\n          printf 'line one\\n'\r\n        run: |\r\n          printf 'second body\\n'",
-        ),
-        "Playwright over isolated HTTPS",
-      ),
-    /must be unique/,
-  );
-  assert.throws(
-    () =>
-      workflowRunBlock(
-        first.replace(
-          "        run: |\r\n          printf 'line one\\n'",
-          "        run: |\r\n        env:",
-        ),
-        "Playwright over isolated HTTPS",
-      ),
-    /run body is empty/,
-  );
-  const firstKeyName = first.replace(
-    "      - working-directory: frontend\r\n        name: Playwright over isolated HTTPS",
-    "      - name: Playwright over isolated HTTPS\r\n        working-directory: frontend",
-  );
-  assert.equal(
-    workflowField(
-      workflowStep(firstKeyName, "Playwright over isolated HTTPS"),
-      "working-directory",
-    ),
-    "frontend",
-  );
-});
-
-test("C2/C3/C4: workflow runner applies Actions errexit and pipefail semantics", async (t) => {
-  const workflow = [
-    "jobs:",
-    "  linux-integration:",
-    "    steps:",
-    "      - name: Shell semantics",
-    "        shell: bash",
-    "        run: |",
-    "          false | true",
-    "          printf 'pipefail disabled\\n'",
-  ].join("\n");
-  const directory = await tempDir(t, "holotes-workflow-shell-");
-  const failure = await runWorkflowFailure(
-    workflow,
-    "Shell semantics",
-    directory,
-  );
-  assert.equal(failure.code, 1);
-  assert.doesNotMatch(failure.stdout, /pipefail disabled/);
-});
-
 test("C2/C3: Linux CI preparation loads the real runner for verify and runtime", async (t) => {
   if (process.platform !== "linux") {
     t.skip("Linux image preparation requires Linux preflight");
     return;
   }
-  const workflow = await readFile(workflowPath, "utf8");
-  const steps = workflowSteps(workflow);
-  const installs = steps.filter((step) =>
-    step.fields.some(({ key, value }) => key === "run" && value === "npm ci"),
-  );
-  assert.equal(installs.length, 1);
-  assert.equal(workflowField(installs[0], "working-directory"), "frontend");
-  const prepare = steps.findIndex((step) =>
-    step.fields.some(
-      ({ key, value }) =>
-        key === "name" &&
-        value === "Prepare verified Linux test and runtime images",
-    ),
-  );
-  assert.notEqual(prepare, -1);
-
   const directory = await tempDir(t, "holotes-clean-prepare-");
   const frontend = join(directory, "frontend");
   const reports = join(directory, "holotes-public");
@@ -1151,20 +700,18 @@ test("C2/C3: Linux CI preparation loads the real runner for verify and runtime",
       recursive: true,
     });
   }
-  if (steps.indexOf(installs[0]) < prepare) {
-    // Represent the packages supplied by npm ci without running an install here.
-    const lock = JSON.parse(
-      await readFile(join(root, "frontend", "package-lock.json"), "utf8"),
+  // Represent the packages supplied by npm ci without running an install here.
+  const lock = JSON.parse(
+    await readFile(join(root, "frontend", "package-lock.json"), "utf8"),
+  );
+  for (const name of ["@playwright/test", "playwright", "playwright-core"]) {
+    const path = `node_modules/${name}`;
+    const source = join(root, "frontend", path);
+    const installed = JSON.parse(
+      await readFile(join(source, "package.json"), "utf8"),
     );
-    for (const name of ["@playwright/test", "playwright", "playwright-core"]) {
-      const path = `node_modules/${name}`;
-      const source = join(root, "frontend", path);
-      const installed = JSON.parse(
-        await readFile(join(source, "package.json"), "utf8"),
-      );
-      assert.equal(installed.version, lock.packages[path].version, name);
-      await cp(source, join(frontend, path), { recursive: true });
-    }
+    assert.equal(installed.version, lock.packages[path].version, name);
+    await cp(source, join(frontend, path), { recursive: true });
   }
 
   for (const target of ["verify", "runtime"]) {
@@ -1205,314 +752,360 @@ test("C2/C3: Linux CI preparation loads the real runner for verify and runtime",
   }
 });
 
-test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts", async (t) => {
-  if (process.platform === "win32") {
+test("C2/C3/C4: Linux workflow binds the executable and fails on upload errors", async () => {
+  const workflow = (await readFile(workflowPath, "utf8")).replaceAll(
+    "\r\n",
+    "\n",
+  );
+  assert.match(workflow, /^permissions:\n  contents: read\n$/m);
+  const job = workflow.slice(workflow.indexOf("\n  linux-integration:\n"));
+  const command = "node frontend/scripts/ci-integration.mjs ";
+  assert.deepEqual(
+    [...job.matchAll(/^      (?:- |  )run: (.+)$/gm)].map((match) => match[1]),
+    [
+      command + "init",
+      "docker logout",
+      "docker build --target msrv -f backend/Dockerfile .",
+      "npm ci",
+      "npm run test:required -- tls",
+      "npm run test:required -- powershell-cli",
+      command + "prepare",
+      command + "postgres",
+      command + "compose",
+      "npx --no-install playwright install --with-deps chromium",
+      command + "browser",
+      command + "finalize",
+    ],
+  );
+  assert.match(
+    job,
+    /^      - working-directory: frontend\n        run: npm ci$/m,
+  );
+  const output = (name) => "$" + "{{ steps.artifacts.outputs." + name + " }}";
+  for (const lines of [
+    ["id: artifacts", "run: " + command + "prepare"],
+    [
+      "env:",
+      "  HOLOTES_CI_VERIFY_ID: " + output("verify"),
+      "run: " + command + "postgres",
+    ],
+    [
+      "env:",
+      "  HOLOTES_CI_VERIFY_ID: " + output("verify"),
+      "  HOLOTES_CI_RUNTIME_ID: " + output("runtime"),
+      "run: " + command + "compose",
+    ],
+    [
+      "env:",
+      "  HOLOTES_E2E_BACKEND_IMAGE: " + output("runtime"),
+      "run: " + command + "browser",
+    ],
+    ["id: diagnostics", "if: always()", "run: " + command + "finalize"],
+  ])
+    assert.ok(
+      job.includes(lines.map((line) => "        " + line + "\n").join("")),
+    );
+  const upload = job.slice(job.indexOf("      - name: Upload sanitized"));
+  assert.match(
+    upload,
+    /^        if: failure\(\) && steps\.diagnostics\.outputs\.ready == 'true'$/m,
+  );
+  assert.match(upload, /^        uses: actions\/upload-artifact@v7$/m);
+  assert.match(upload, /^          if-no-files-found: error$/m);
+  assert.doesNotMatch(job, /continue-on-error|^        run: \|/m);
+  assert.deepEqual(
+    [...upload.matchAll(/^            (.+)$/gm)].map((match) => match[1]),
+    ["verify", "runtime", "compose", "e2e"].map(
+      (stage) => "$" + "{{ runner.temp }}/holotes-upload/" + stage + ".json",
+    ),
+  );
+});
+
+const verifyId = "sha256:b" + "a".repeat(63);
+const runtimeId = "sha256:c" + "a".repeat(63);
+const privateCanary = "PRIVATE_CI_CHILD_9371";
+
+async function ciFixture(t) {
+  const directory = await tempDir(t, "holotes-ci-executable-");
+  const scripts = join(directory, "frontend", "scripts");
+  const bin = join(directory, "bin");
+  await Promise.all([mkdir(scripts, { recursive: true }), mkdir(bin)]);
+  for (const file of [
+    "ci-integration.mjs",
+    "e2e-diagnostics.mjs",
+    "e2e-plan.mjs",
+  ])
+    await cp(join(root, "frontend", "scripts", file), join(scripts, file));
+  await writeFile(
+    join(scripts, "e2e.mjs"),
+    [
+      'import assert from "node:assert/strict";',
+      'import { link, mkdir, rename, symlink, writeFile } from "node:fs/promises";',
+      'import { join } from "node:path";',
+      'import { writeArtifactResult } from "./e2e-diagnostics.mjs";',
+      "assert.equal(process.env.GITHUB_OUTPUT, undefined);",
+      "assert.equal(process.argv.length, 3);",
+      'const target = process.argv[2].split("=")[1];',
+      'assert.equal(process.argv[2], "--prepare=" + target);',
+      "const dir = process.env.HOLOTES_E2E_ARTIFACT_RESULT_DIR;",
+      'const file = join(dir, "image.json");',
+      'const id = target === "verify" ? process.env.HOLOTES_CI_VERIFY_ID : process.env.HOLOTES_CI_RUNTIME_ID;',
+      'const value = { target, id, state: target === "verify" ? "built" : "available" };',
+      'console.log("Artifact wrong sha256:foreign (built)");',
+      'console.error("' + privateCanary + '");',
+      'if (target === "verify") switch (process.env.PREPARE_FAULT) {',
+      '  case "target": await writeArtifactResult(dir, "runtime", value); process.exit(0);',
+      '  case "state": value.state = "needs-build"; break;',
+      '  case "id": value.id = "mutable-tag"; break;',
+      '  case "extra": value.path = "/private/child"; break;',
+      '  case "size": await writeFile(file, " ".repeat(257)); process.exit(0);',
+      '  case "duplicate-key": await writeFile(file, JSON.stringify(value).replace("{", \'{ "target":"runtime",\') + "\\n"); process.exit(0);',
+      '  case "duplicate-file": await writeFile(join(dir, "duplicate.json"), JSON.stringify(value)); break;',
+      '  case "link": case "hardlink": {',
+      '    const outside = join(process.env.RUNNER_TEMP, "outside.json");',
+      '    await writeFile(outside, JSON.stringify(value) + "\\n");',
+      '    await (process.env.PREPARE_FAULT === "link" ? symlink : link)(outside, file); process.exit(0);',
+      "  }",
+      '  case "replace": await rename(dir, dir + "-old"); await mkdir(dir, { mode: 0o700 }); break;',
+      '  case "missing": process.exit(0);',
+      '  case "exit": process.exit(37);',
+      '  case "signal": process.kill(process.pid, "SIGTERM");',
+      "}",
+      'if (["state", "id", "extra"].includes(process.env.PREPARE_FAULT))',
+      '  await writeFile(file, JSON.stringify(value) + "\\n");',
+      "else await writeArtifactResult(dir, target, value);",
+    ].join("\n"),
+  );
+  const shellFixture = [
+    "#!" + process.execPath,
+    'const assert = require("node:assert/strict");',
+    'const { basename, join } = require("node:path");',
+    'const { appendFileSync } = require("node:fs");',
+    "const executable = basename(process.argv[1]);",
+    "const args = process.argv.slice(2);",
+    "const env = process.env;",
+    "assert.equal(env.GITHUB_OUTPUT, undefined);",
+    "let label = executable;",
+    'if (executable === "pwsh") {',
+    "  assert.equal(process.cwd(), env.CI_FIXTURE_ROOT);",
+    '  assert.deepEqual(args.slice(0, 8), ["-NoLogo", "-NoProfile", "-File", "./backend/infra/test-compose.ps1", "-Context", "default", "-VerifyImage", env.HOLOTES_CI_VERIFY_ID]);',
+    '  if (args[8] === "-OnlyRustPostgres") {',
+    '    assert.equal(env.GITHUB_ACTIONS, "false");',
+    "    assert.equal(args.length, 11);",
+    '    label = args.slice(9).join(" ");',
+    "  } else {",
+    '    assert.deepEqual(args.slice(8), ["-BackendImage", env.HOLOTES_CI_RUNTIME_ID]);',
+    '    assert.equal(env.GITHUB_ACTIONS, "true");',
+    '    label = "compose";',
+    "  }",
+    "} else {",
+    '  assert.equal(executable, "npm");',
+    '  assert.equal(process.cwd(), join(env.CI_FIXTURE_ROOT, "frontend"));',
+    '  assert.deepEqual(args, ["run", "test:compose"]);',
+    "  assert.equal(env.HOLOTES_E2E_BACKEND_IMAGE, env.HOLOTES_CI_RUNTIME_ID);",
+    "}",
+    'appendFileSync(join(env.RUNNER_TEMP, "calls"), label + "\\n");',
+    'console.log("' + privateCanary + '");',
+    'console.error("' + privateCanary + '");',
+    "if (env.FAIL_CHILD === label) process.exit(101);",
+  ].join("\n");
+  for (const executable of ["pwsh", "npm"])
+    await writeFile(join(bin, executable), shellFixture, { mode: 0o700 });
+  return (runnerTemp, action, extra = {}) =>
+    run(process.execPath, [join(scripts, "ci-integration.mjs"), action], {
+      cwd: directory,
+      timeout: 15_000,
+      env: {
+        ...process.env,
+        PATH: bin + ":" + process.env.PATH,
+        GITHUB_ACTIONS: "true",
+        GITHUB_OUTPUT: join(runnerTemp, "outputs"),
+        RUNNER_TEMP: runnerTemp,
+        CI_FIXTURE_ROOT: directory,
+        HOLOTES_CI_VERIFY_ID: verifyId,
+        HOLOTES_CI_RUNTIME_ID: runtimeId,
+        HOLOTES_E2E_BACKEND_IMAGE: runtimeId,
+        ...extra,
+      },
+    });
+}
+
+async function assertStage(directory, name, exit) {
+  const path = join(directory, "holotes-stages", name + ".json");
+  assert.deepEqual(JSON.parse(await readFile(path, "utf8")), {
+    state: "finished",
+    exit,
+  });
+}
+
+test("C1: structured artifact results reject invalid files and preserve private stdout", async (t) => {
+  if (process.platform !== "linux") {
     t.skip(
-      "Linux workflow wrappers require a Linux environment for mode-700 assertions",
+      "Linux integration executable requires a Linux shell and signal semantics",
     );
     return;
   }
-  const workflow = await readFile(workflowPath, "utf8");
-  const directory = await tempDir(t, "holotes-workflow-");
-  const privateChannel = await runWorkflowBlock(
-    workflow,
-    "Create private diagnostics channel",
-    directory,
-  );
-  assert.equal(privateChannel.stderr, "");
-  for (const name of ["holotes-public", "holotes-stages"]) {
-    const info = await lstat(join(directory, name));
-    assert.ok(info.isDirectory());
-    assert.equal(info.mode & 0o777, 0o700, `${name} must be private`);
-  }
-
-  const verifyDigest = `sha256:b${"a".repeat(63)}`;
-  const runtimeDigest = `sha256:c${"a".repeat(63)}`;
-  const prepareOutput = join(directory, "prepare-output");
-  const prepareResult = await runWorkflowBlock(
-    workflow,
-    "Prepare verified Linux test and runtime images",
-    directory,
-    {
-      outputFile: prepareOutput,
-      EXPECTED_ROOT: gitBashPath(resolve(root)),
-      prefix: `node() {
-        [[ "$PWD" == "$EXPECTED_ROOT" ]] || return 91
-        if [[ "$1" == frontend/scripts/e2e.mjs ]]; then
-          [[ "$#" -eq 2 && "$2" == --prepare=* ]] || return 92
-          target="\${2#--prepare=}"
-          case "$target" in
-            verify) printf 'Artifact verify ${verifyDigest} (built)\\n' ;;
-            runtime) printf 'Artifact runtime ${runtimeDigest} (built)\\n' ;;
-            *) return 93 ;;
-          esac
-          return 0
-        fi
-        [[ "$1" == frontend/scripts/e2e-diagnostics.mjs && "$2" == --extract-artifact && "$#" -eq 4 ]] || return 94
-        command node "$@"
-      }`,
-    },
-  );
-  assert.equal(prepareResult.stderr, "");
-  assert.equal(
-    await readFile(prepareOutput, "utf8"),
-    `verify=${verifyDigest}\nruntime=${runtimeDigest}\n`,
-  );
-  for (const target of ["verify", "runtime"])
-    assert.deepEqual(
-      JSON.parse(
-        await readFile(
-          join(directory, "holotes-stages", `${target}.json`),
-          "utf8",
-        ),
-      ),
-      { state: "finished", exit: 0 },
-    );
-  assert.doesNotMatch(
-    (await readdir(directory)).join("\n"),
-    /holotes-prepare\./,
-  );
-
-  const badOutput = join(directory, "prepare-bad-output");
-  const badPrepare = await runWorkflowFailure(
-    workflow,
-    "Prepare verified Linux test and runtime images",
-    directory,
-    {
-      outputFile: badOutput,
-      EXPECTED_ROOT: gitBashPath(resolve(root)),
-      prefix: `node() {
-        [[ "$PWD" == "$EXPECTED_ROOT" ]] || return 91
-        if [[ "$1" == frontend/scripts/e2e.mjs ]]; then
-          [[ "$#" -eq 2 && "$2" == --prepare=verify ]] || return 92
-          printf 'Artifact verify ${verifyDigest} (built) trailing\\n'
-          return 0
-        fi
-        [[ "$1" == frontend/scripts/e2e-diagnostics.mjs && "$2" == --extract-artifact && "$#" -eq 4 ]] || return 94
-        command node "$@"
-      }`,
-    },
-  );
-  assert.equal(badPrepare.code, 1);
-  assert.doesNotMatch(badPrepare.stdout, /Artifact verify/);
-  assert.doesNotMatch(badPrepare.stderr, /Artifact verify/);
-  assert.match(badPrepare.stderr, /verify artifact record rejected/);
-  await assert.rejects(readFile(badOutput), { code: "ENOENT" });
-  assert.doesNotMatch(
-    (await readdir(directory)).join("\n"),
-    /holotes-prepare\./,
-  );
-
-  const failedChild = `
-    pwsh() {
-      [[ "$PWD" == "$EXPECTED_ROOT" ]] || return 91
-      [[ "$#" -eq 10 && "$1" == -NoLogo && "$2" == -NoProfile && "$3" == -File && "$4" == ./backend/infra/test-compose.ps1 && "$5" == -Context && "$6" == default && "$7" == -VerifyImage && "$8" == "$HOLOTES_CI_VERIFY_ID" && "$9" == -BackendImage && "\${10}" == "$HOLOTES_CI_RUNTIME_ID" ]] || return 92
-      printf 'PRIVATE_CANARY_4b9 stdout\\n'
-      printf 'PRIVATE_CANARY_4b9 stderr\\n' >&2
-      return 101
-    }
-    npm() {
-      [[ "$PWD" == "$EXPECTED_FRONTEND" ]] || return 93
-      [[ "$#" -eq 2 && "$1" == run && "$2" == test:compose && "$HOLOTES_E2E_BACKEND_IMAGE" == "$EXPECTED_RUNTIME" ]] || return 94
-      printf 'PRIVATE_CANARY_4b9 stdout\\n'
-      printf 'PRIVATE_CANARY_4b9 stderr\\n' >&2
-      return 101
-    }
-  `;
-  for (const [step, stageName] of [
-    ["PostgreSQL and Compose tests", "compose"],
-    ["Playwright over isolated HTTPS", "e2e"],
+  const runCi = await ciFixture(t);
+  for (const [fault, code] of [
+    ["", 0],
+    ["target", 1],
+    ["state", 1],
+    ["id", 1],
+    ["extra", 1],
+    ["size", 1],
+    ["duplicate-key", 1],
+    ["duplicate-file", 1],
+    ["link", 1],
+    ["hardlink", 1],
+    ["replace", 1],
+    ["missing", 1],
+    ["exit", 37],
+    ["signal", 143],
   ]) {
-    const failure = await runWorkflowFailure(workflow, step, directory, {
-      EXPECTED_ROOT: gitBashPath(resolve(root)),
-      EXPECTED_FRONTEND: gitBashPath(resolve(join(root, "frontend"))),
-      EXPECTED_RUNTIME: runtimeDigest,
-      prefix: failedChild,
-    });
-    assert.equal(failure.code, 101);
-    assert.doesNotMatch(failure.stdout, /PRIVATE_CANARY_4b9/);
-    assert.doesNotMatch(failure.stderr, /PRIVATE_CANARY_4b9/);
-    assert.match(failure.stderr, /failed exit=101/);
-    assert.deepEqual(
-      JSON.parse(
-        await readFile(
-          join(directory, "holotes-stages", `${stageName}.json`),
-          "utf8",
-        ),
-      ),
-      { state: "finished", exit: 101 },
-    );
+    const directory = await tempDir(t);
+    await runCi(directory, "init");
+    const preparation = runCi(directory, "prepare", { PREPARE_FAULT: fault });
+    const result = code
+      ? await preparation.catch((error) => error)
+      : await preparation;
+    assert.equal(result.code ?? 0, code, fault);
     assert.doesNotMatch(
-      (await readdir(directory)).join("\n"),
-      /holotes-(?:compose|e2e)\./,
+      result.stdout + result.stderr,
+      /PRIVATE_CI_CHILD_9371|Artifact wrong/,
     );
+    await assertStage(directory, "verify", code === 1 ? 0 : code);
+    const outputs = join(directory, "outputs");
+    if (code) {
+      await assert.rejects(readFile(outputs), { code: "ENOENT" });
+      await assert.rejects(
+        lstat(join(directory, "holotes-stages", "runtime.json")),
+        { code: "ENOENT" },
+      );
+    } else {
+      await assertStage(directory, "runtime", 0);
+      assert.equal(
+        await readFile(outputs, "utf8"),
+        "verify=" + verifyId + "\nruntime=" + runtimeId + "\n",
+      );
+    }
+    if (fault !== "replace")
+      assert.ok(
+        (await readdir(directory)).every(
+          (name) => !name.startsWith("holotes-artifact-"),
+        ),
+      );
   }
+  const directory = await tempDir(t, "holotes-artifact-");
+  const value = { state: "built", id: verifyId };
+  await writeArtifactResult(directory, "verify", value);
+  const file = join(directory, "image.json");
+  const bytes = await readFile(file);
+  assert.equal((await lstat(file)).mode & 0o777, 0o600);
+  await assert.rejects(
+    writeArtifactResult(directory, "verify", { ...value, id: runtimeId }),
+    { code: "EEXIST" },
+  );
+  assert.deepEqual(await readFile(file), bytes);
+});
 
-  const prepare = workflowRunBlock(
-    workflow,
-    "Prepare verified Linux test and runtime images",
-  );
-  assert.match(prepare, /printf '\{\"state\":\"started\"\}/);
-  assert.match(prepare, /child_code=\$\?/);
-  assert.match(
-    prepare,
-    /node frontend\/scripts\/e2e\.mjs --prepare="\$target"/,
-  );
-  assert.match(
-    prepare,
-    /node frontend\/scripts\/e2e-diagnostics\.mjs --extract-artifact "\$private" "\$target"/,
-  );
-  assert.match(
-    prepare,
-    /printf '%s=%s\\n' "\$target" "\$image" >> "\$GITHUB_OUTPUT"/,
-  );
-  assert.match(prepare, /rm -f -- "\$private"/);
-  assert.match(prepare, /exit "\$extract_code"/);
-
-  const compose = workflowRunBlock(workflow, "PostgreSQL and Compose tests");
-  assert.match(compose, /child_code=\$\?/);
-  assert.match(compose, /rm -f -- "\$private"/);
-  assert.match(compose, /finished.*exit/);
-  assert.match(compose, /exit "\$child_code"/);
-
-  const e2e = workflowRunBlock(workflow, "Playwright over isolated HTTPS");
-  assert.match(e2e, /npm run test:compose/);
-  assert.match(e2e, /exit "\$child_code"/);
-  const finalize = workflowRunBlock(
-    workflow,
-    "Validate and prepare safe diagnostics",
-  );
-  assert.match(finalize, /--finalize/);
-  const finalizeStep = workflowStep(
-    workflow,
-    "Validate and prepare safe diagnostics",
-  );
-  assert.equal(workflowField(finalizeStep, "id"), "diagnostics");
-  assert.equal(workflowField(finalizeStep, "if"), "always()");
-
-  const failedFinalizeDir = await tempDir(t, "holotes-finalize-fail-");
-  const failedPublic = join(failedFinalizeDir, "holotes-public");
-  const failedStages = join(failedFinalizeDir, "holotes-stages");
-  await Promise.all([mkdir(failedPublic), mkdir(failedStages)]);
-  for (const [stageName, exit] of [
-    ["verify", 0],
-    ["runtime", 0],
-    ["compose", 101],
-    ["e2e", 101],
-  ])
-    await writeFile(
-      join(failedStages, `${stageName}.json`),
-      JSON.stringify({ state: "finished", exit }),
-    );
-  const failedOutput = join(failedFinalizeDir, "finalize-failed-output");
-  const finalizeFailure = await runWorkflowFailure(
-    workflow,
-    "Validate and prepare safe diagnostics",
-    failedFinalizeDir,
-    { outputFile: failedOutput },
-  );
-  assert.equal(finalizeFailure.code, 1);
-  assert.match(
-    finalizeFailure.stderr,
-    /diagnostics-finalization-failed exit=1/,
-  );
-  assert.doesNotMatch(
-    finalizeFailure.stdout + finalizeFailure.stderr,
-    /ready=true/,
-  );
-  await assert.rejects(readFile(failedOutput), { code: "ENOENT" });
-
-  const successDir = await tempDir(t, "holotes-finalize-pass-");
-  const publicDir = join(successDir, "holotes-public");
-  const stagesDir = join(successDir, "holotes-stages");
-  await Promise.all([mkdir(publicDir), mkdir(stagesDir)]);
-  const validReports = new Map();
-  for (const [stageName, status, exit, phase] of [
-    ["verify", "passed", 0, "prepare"],
-    ["runtime", "passed", 0, "prepare"],
-    ["compose", "passed", 0, "foundation"],
-    ["e2e", "failed", 101, "preflight"],
+test("C2/C3/C4: executable records failures, finalizes safe files and fails if output cannot be published", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Linux integration executable requires a Linux shell");
+    return;
+  }
+  const runCi = await ciFixture(t);
+  const directory = await tempDir(t);
+  await runCi(directory, "init");
+  for (const name of ["holotes-public", "holotes-stages"])
+    assert.equal((await lstat(join(directory, name))).mode & 0o777, 0o700);
+  await assert.rejects(runCi(directory, "init"), { code: 1 });
+  for (const [command, label, name] of [
+    ["compose", "compose", "compose"],
+    ["browser", "npm", "e2e"],
   ]) {
-    const value = diagnostic({
-      stage: stageName,
-      status,
-      phase,
-      primary: status === "passed" ? null : primary(),
-      process: {
-        outcome: status === "passed" ? "passed" : "failed",
-        code: exit,
-        signal: null,
-        durationMs: 1,
-        closed: true,
-        firstFailure: null,
-        interruption: null,
-      },
-    });
-    validReports.set(
-      stageName,
-      await writeDiagnostic(join(publicDir, `${stageName}.json`), value),
+    const error = await runCi(directory, command, { FAIL_CHILD: label }).catch(
+      (failure) => failure,
     );
-    await writeFile(
-      join(stagesDir, `${stageName}.json`),
-      JSON.stringify({ state: "finished", exit }),
+    assert.equal(error.code, 101);
+    assert.match(error.stderr, /failed exit=101/);
+    assert.doesNotMatch(error.stdout + error.stderr, /PRIVATE_CI_CHILD_9371/);
+    await assertStage(directory, name, 101);
+    await writeDiagnostic(
+      join(directory, "holotes-public", name + ".json"),
+      diagnostic({
+        stage: name,
+        phase: name === "compose" ? "foundation" : "preflight",
+      }),
     );
   }
-  const successOutput = join(successDir, "finalize-success-output");
-  const finalizeSuccess = await runWorkflowBlock(
-    workflow,
-    "Validate and prepare safe diagnostics",
-    successDir,
-    { outputFile: successOutput },
-  );
-  assert.equal(finalizeSuccess.stdout, "");
-  assert.equal(
-    finalizeSuccess.stderr,
-    `${formatDiagnosticSummary(validReports.get("e2e"))}\n`,
-  );
-  assert.equal(await readFile(successOutput, "utf8"), "ready=true\n");
-  assert.deepEqual((await readdir(join(successDir, "holotes-upload"))).sort(), [
+  const output = join(directory, "outputs");
+  await runCi(directory, "finalize");
+  assert.equal(await readFile(output, "utf8"), "ready=true\n");
+  assert.deepEqual((await readdir(join(directory, "holotes-upload"))).sort(), [
     "compose.json",
     "e2e.json",
-    "runtime.json",
-    "verify.json",
   ]);
-  for (const [stageName, expected] of validReports)
-    assert.deepEqual(
-      JSON.parse(
-        await readFile(
-          join(successDir, "holotes-upload", `${stageName}.json`),
-          "utf8",
-        ),
-      ),
-      expected,
-    );
+  const blocked = await tempDir(t);
+  await runCi(blocked, "init");
+  await cp(
+    join(directory, "holotes-public", "compose.json"),
+    join(blocked, "holotes-public", "compose.json"),
+  );
+  await cp(
+    join(directory, "holotes-stages", "compose.json"),
+    join(blocked, "holotes-stages", "compose.json"),
+  );
+  await mkdir(join(blocked, "outputs"));
+  await assert.rejects(
+    runCi(blocked, "finalize"),
+    (error) =>
+      error.code === 1 && /diagnostics-finalization-failed/.test(error.stderr),
+  );
+  assert.deepEqual(await readdir(join(blocked, "holotes-upload")), [
+    "compose.json",
+  ]);
+  const missing = await tempDir(t);
+  await runCi(missing, "init");
+  await assert.rejects(runCi(missing, "prepare", { PREPARE_FAULT: "exit" }), {
+    code: 37,
+  });
+  await assert.rejects(
+    runCi(missing, "finalize"),
+    (error) =>
+      error.code === 1 && /verify diagnostics-missing/.test(error.stderr),
+  );
+  await assert.rejects(lstat(join(missing, "outputs")), { code: "ENOENT" });
+});
 
-  const uploadStep = workflowStep(
-    workflow,
-    "Upload sanitized Linux integration diagnostics",
-  );
-  assert.equal(
-    workflowField(uploadStep, "if"),
-    "failure() && steps.diagnostics.outputs.ready == 'true'",
-  );
-  assert.equal(workflowField(uploadStep, "uses"), "actions/upload-artifact@v7");
-  const pathStart = uploadStep.lines.findIndex((line) =>
-    /^          path: \|\s*$/.test(line),
-  );
-  assert.notEqual(pathStart, -1, "upload path list missing");
-  const paths = [];
-  for (const line of uploadStep.lines.slice(pathStart + 1)) {
-    if (!line) continue;
-    if (!/^            /.test(line)) break;
-    paths.push(line.slice(12));
+test("Required CI runs the two bulk and two time-zone profiles once and stops on failure", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Linux integration executable requires a Linux shell");
+    return;
   }
-  assert.deepEqual(paths, [
-    "${{ runner.temp }}/holotes-upload/verify.json",
-    "${{ runner.temp }}/holotes-upload/runtime.json",
-    "${{ runner.temp }}/holotes-upload/compose.json",
-    "${{ runner.temp }}/holotes-upload/e2e.json",
-  ]);
-  assert.doesNotMatch(paths.join("\n"), /\*|holotes-public|holotes-stages/);
+  const runCi = await ciFixture(t);
+  const profiles = [
+    "-BulkCase Contract",
+    "-BulkCase Rollback",
+    "-TimeZoneCase Fresh",
+    "-TimeZoneCase Upgrade",
+  ];
+  for (const failure of ["", profiles[1]]) {
+    const directory = await tempDir(t);
+    const result = await runCi(directory, "postgres", {
+      FAIL_CHILD: failure,
+    }).catch((error) => error);
+    assert.doesNotMatch(result.stdout + result.stderr, /PRIVATE_CI_CHILD_9371/);
+    assert.deepEqual(
+      (await readFile(join(directory, "calls"), "utf8")).trim().split("\n"),
+      failure ? profiles.slice(0, 2) : profiles,
+    );
+    if (failure) {
+      assert.equal(result.code, 101);
+      assert.match(result.stderr, /BulkCase Rollback failed exit=101/);
+    } else {
+      assert.equal(result.stderr, "");
+    }
+  }
 });
 
 test("F1: frontend CI keeps the new diagnostic contract suite in the frontend job", async () => {
@@ -1521,10 +1114,49 @@ test("F1: frontend CI keeps the new diagnostic contract suite in the frontend jo
     workflow.indexOf("  frontend:"),
     workflow.indexOf("  linux-integration:"),
   );
-  assert.match(
-    frontend,
-    /npm ci[\s\S]*node --test scripts\/e2e-diagnostics\.test\.mjs/,
-  );
+  assert.match(frontend, /npm ci[\s\S]*npm run test:required -- contracts/);
+});
+
+test("Required Node tests reject changes to the execution inventory", async () => {
+  const expected = { "fixture.test.mjs": ["first", "second"] };
+  const file = resolve("fixture.test.mjs");
+  const event = (type, name, extra) => ({
+    type,
+    data: { file, name, ...extra },
+  });
+  const runCase = (name, extra) => [
+    event("test:enqueue", name),
+    event("test:dequeue", name),
+    event("test:pass", name, extra),
+  ];
+  const exit = {
+    type: "test:summary",
+    data: { success: true, counts: { passed: 2 } },
+  };
+  const first = runCase("first");
+  const second = runCase("second");
+  const valid = [...first, ...second, exit];
+  const collect = (events) =>
+    Array.fromAsync(requiredTestEvents(events, expected));
+  assert.deepEqual(await collect(valid), valid);
+
+  for (const [events, reason] of [
+    [
+      [event("test:pass", file, { nesting: 0 }), exit],
+      /Missing test:enqueue: .*first/,
+    ],
+    [[...first, exit], /Missing test:enqueue: .*second/],
+    [[...first, ...runCase("foreign"), exit], /Unexpected test ID/],
+    [[...first, ...second, ...first, exit], /Duplicated/],
+    [[...first, ...second, ...runCase("foreign"), exit], /Unexpected test ID/],
+    [[...first, ...runCase("second", { skip: true }), exit], /Skipped/],
+    [[...first, ...runCase("second", { todo: true }), exit], /todo test/],
+    [[...first, second[0], exit], /Missing test:dequeue/],
+    [[...first, ...second.slice(0, 2), exit], /Missing test:pass/],
+    [[...first, ...second], /Missing or repeated Node test summary/],
+  ]) {
+    await assert.rejects(collect(events), reason);
+  }
 });
 
 test("C4/A6: validator rejects unknown keys, types, paths, IDs and status contradictions", () => {
@@ -1550,6 +1182,22 @@ test("C4/A6: validator rejects unknown keys, types, paths, IDs and status contra
       value.primary.message = "CANARY_SECRET_8a4";
     },
     (value) => {
+      value.status = "passed";
+    },
+    (value) => {
+      value.primary.sequence = 1;
+      value.secondary.push({ ...primary(), sequence: 1 });
+    },
+    (value) => {
+      value.primary.sequence = 2;
+      value.secondary.push({ ...primary(), sequence: 1 });
+    },
+    (value) => {
+      value.evidence.truncated = true;
+    },
+    (value) => {
+      value.secondary = [value.primary];
+      value.primary = null;
       value.status = "passed";
     },
     (value) => {
@@ -1691,6 +1339,8 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
   process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
   const testCase = { tags: ["@case-auth-prep", "@phase-auth-prep"] };
   const reporter = new AcceptanceReporter();
+  const events = [];
+  reporter.appendSidecar = (event) => events.push(event);
   reporter.onBegin({}, { allTests: () => [testCase] });
   const observation = {
     schema: 1,
@@ -1700,6 +1350,7 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
     dropped: false,
     incomplete: false,
   };
+  reporter.onTestBegin(testCase, { retry: 0 });
   reporter.onTestEnd(testCase, {
     status: "failed",
     retry: 0,
@@ -1716,18 +1367,15 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
   });
   reporter.onEnd({ status: "failed" });
   const report = JSON.parse(await readFile(reportPath, "utf8"));
-  assert.deepEqual(report.failureEvents[0].observation, observation);
-  const source = await readFile(
-    join(root, "frontend", "scripts", "e2e.mjs"),
-    "utf8",
-  );
+  const firstFailure = report.tests[0].attempts[0].failure;
+  assert.deepEqual(firstFailure.observation, observation);
   const delivered = await exerciseRunnerBrowser({
-    source,
     report,
     discovery: false,
     phase: "auth-prep",
     expected: ["auth-prep"],
     outcome: "failed",
+    sidecar: journalLines(...events),
   });
   assert.equal(
     JSON.stringify(delivered.diagnostic.playwright.primary.observation),
@@ -1736,12 +1384,12 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
   assert.equal(delivered.diagnostic.playwright.process.code, 101);
   assert.equal(delivered.diagnostic.playwright.primary.id, "auth-prep");
   assert.equal(delivered.diagnostic.playwright.primary.sequence, 1);
-  assert.equal(report.failureEvents[0].sequence, 1);
+  assert.equal(delivered.diagnostic.playwright.evidenceComplete, true);
+  assert.equal(firstFailure.sequence, 1);
 
   const passingAttempt = structuredClone(report);
   passingAttempt.tests[0].attempts[0].status = "passed";
   const rejectedContext = await exerciseRunnerBrowser({
-    source,
     report: passingAttempt,
     discovery: false,
     phase: "auth-prep",
@@ -1764,22 +1412,11 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
   const secondFunctional = structuredClone(functional.tests[0]);
   secondFunctional.id = "banking-statement";
   secondFunctional.attempts[0].failure.id = "banking-statement";
+  secondFunctional.attempts[0].failure.sequence = 2;
   secondFunctional.attempts[0].failure.observation.events[0].n = 2;
   functional.tests.push(secondFunctional);
-  functional.failureEvents = ["jobs-late-202", "banking-statement"].map(
-    (failureId, sequence) => ({
-      ...report.failureEvents[0],
-      id: failureId,
-      retry: 0,
-      sequence: sequence + 1,
-      observation: {
-        ...observation,
-        events: [{ ...observation.events[0], n: sequence + 1 }],
-      },
-    }),
-  );
+  functional.lastStarted = secondFunctional.id;
   const twoFailures = await exerciseRunnerBrowser({
-    source,
     report: functional,
     discovery: false,
     phase: "functional",
@@ -1858,26 +1495,23 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
     event: "end",
     id: "auth-prep",
     phase: "auth-prep",
-    status: "failed",
-    sequence: 1,
+    ...report.tests[0].attempts[0],
     failure: {
-      id: "auth-prep",
-      sequence: 1,
+      ...firstFailure,
       kind: "assertion",
-      retry: 0,
-      status: "failed",
       matcher: "toBeVisible",
-      observation,
     },
   };
   const fallback = await exerciseRunnerBrowser({
-    source,
     report: fallbackReport,
     discovery: false,
     phase: "auth-prep",
     expected: ["auth-prep"],
     outcome: "failed",
-    sidecar: `${JSON.stringify(fallbackEvent)}\n`,
+    sidecar: journalLines(
+      { event: "start", id: "auth-prep", retry: 0 },
+      fallbackEvent,
+    ),
   });
   assert.ok(
     fallback.diagnostic.playwright.primary,
@@ -1917,9 +1551,8 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
 
   const secret = "CANARY_SECRET_ci9";
   const malformed = structuredClone(report);
-  malformed.failureEvents[0].observation.events[0].secret = secret;
+  malformed.tests[0].attempts[0].failure.observation.events[0].secret = secret;
   const rejected = await exerciseRunnerBrowser({
-    source,
     report: malformed,
     discovery: false,
     phase: "auth-prep",
@@ -1963,14 +1596,16 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     tags: [`@case-${id}`, "@phase-functional"],
     location: { file: sourceFile, line: 1, column: 1 },
   };
+  const secondId = "case-fixture-02";
+  const secondCase = { tags: [`@case-${secondId}`, "@phase-functional"] };
   const reporter = new AcceptanceReporter();
-  reporter.onBegin({}, { allTests: () => [testCase] });
+  reporter.onBegin({}, { allTests: () => [testCase, secondCase] });
   const firstError = {
     message: "expect(x).toBe(1)",
     location: { file: sourceFile, line: 10, column: 3 },
   };
   reporter.onTestBegin(testCase, { retry: 0 });
-  reporter.onTestEnd(testCase, {
+  const failed = {
     status: "failed",
     workerIndex: 0,
     retry: 0,
@@ -1979,7 +1614,14 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     steps: [
       { category: "expect", error: firstError, location: firstError.location },
     ],
+  };
+  reporter.onTestEnd(testCase, failed);
+  reporter.onError({
+    message: "global worker failure",
+    location: { file: sourceFile, line: 55, column: 2 },
   });
+  reporter.onTestBegin(secondCase, { retry: 0 });
+  reporter.onTestEnd(secondCase, failed);
   reporter.onTestBegin(testCase, { retry: 1 });
   reporter.onTestEnd(testCase, {
     status: "passed",
@@ -1988,10 +1630,6 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     duration: 4,
     errors: [],
     steps: [],
-  });
-  reporter.onError({
-    message: "global worker failure",
-    location: { file: sourceFile, line: 55, column: 2 },
   });
   reporter.onEnd({ status: "failed" });
   const report = JSON.parse(await readFile(reportPath, "utf8"));
@@ -2008,34 +1646,34 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     ],
   );
   assert.equal(report.tests[0].attempts[1].failure, null);
+  assert.equal(Object.hasOwn(report, "failureEvents"), false);
   assert.deepEqual(
-    report.failureEvents.map((event) => [event.id, event.sequence]),
+    [
+      report.tests[0].attempts[0].failure,
+      report.globalErrors[0],
+      report.tests[1].attempts[0].failure,
+    ].map(({ id, sequence }) => [id, sequence]),
     [
       [id, 1],
       [null, 2],
+      [secondId, 3],
     ],
   );
-  assert.equal(
-    report.failureEvents[0].sequence,
-    report.tests[0].attempts[0].failure.sequence,
-  );
-  assert.equal(report.globalErrors[0].id, null);
-  const events = (await readFile(eventPath, "utf8"))
-    .trim()
-    .split("\n")
-    .map(JSON.parse);
+  const sidecar = await readFile(eventPath, "utf8");
+  const events = sidecar.trim().split("\n").map(JSON.parse);
   assert.deepEqual(
     events.map((event) => event.event),
-    ["start", "end", "start", "end", "global"],
+    ["start", "end", "global", "start", "end", "start", "end"],
   );
   assert.deepEqual(
-    events.slice(0, 4).map((event) => event.retry),
-    [0, 0, 1, 1],
+    events
+      .filter((event) => event.event !== "global")
+      .map((event) => event.retry),
+    [0, 0, 0, 0, 1, 1],
   );
-  assert.equal(events[1].failure.id, id);
-  assert.equal(events[1].sequence, 1);
-  assert.equal(events[1].failure.sequence, 1);
-  assert.deepEqual(events[3], {
+  assert.deepEqual(events[1].failure, report.tests[0].attempts[0].failure);
+  assert.deepEqual(events[2].failure, report.globalErrors[0]);
+  assert.deepEqual(events[6], {
     event: "end",
     id,
     phase: "functional",
@@ -2044,9 +1682,74 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     executed: true,
     durationMs: 4,
     failure: null,
-    sequence: null,
   });
-  assert.equal(events.at(-1).failure.id, null);
+  const options = { discovery: false, expected: [id, secondId], sidecar };
+  const normal = await exerciseRunnerBrowser({
+    ...options,
+    report,
+    outcome: "failed",
+    savePublic: "cleanup-failed",
+  });
+  const {
+    primary: first,
+    secondary,
+    evidenceComplete,
+  } = normal.diagnostic.playwright;
+  assert.equal(evidenceComplete, true);
+  assert.deepEqual(
+    [first, ...secondary].map(({ id, sequence }) => [id, sequence]),
+    [
+      [id, 1],
+      [null, 2],
+      [secondId, 3],
+    ],
+  );
+  assert.equal(first.kind, "assertion");
+  assert.equal(normal.diagnostic.results[id].status, "passed");
+  assert.deepEqual(normal.saved.primary, first);
+  assert.deepEqual(normal.saved.secondary, secondary);
+  assert.equal(normal.saved.cleanup.status, "failed");
+  assert.equal(normal.saved.cleanup.confirmed, false);
+
+  const crashed = await exerciseRunnerBrowser({
+    ...options,
+    outcome: "timeout",
+  });
+  assert.equal(crashed.diagnostic.playwright.primary.kind, "timeout");
+  assert.deepEqual(crashed.diagnostic.playwright.secondary, [
+    first,
+    ...secondary,
+  ]);
+  assert.deepEqual(crashed.diagnostic.results, normal.diagnostic.results);
+  assert.equal(crashed.diagnostic.playwright.evidenceComplete, false);
+
+  const conflicting = structuredClone(report);
+  conflicting.tests[0].attempts[1].durationMs++;
+  const mismatch = await exerciseRunnerBrowser({
+    ...options,
+    report: conflicting,
+  });
+  assert.match(mismatch.error.message, /report invalid-schema/);
+  assert.deepEqual(mismatch.diagnostic.playwright.primary, first);
+  assert.equal(mismatch.diagnostic.playwright.evidenceComplete, false);
+
+  const duplicate = structuredClone(report);
+  duplicate.tests[1].attempts[0].failure.sequence = 2;
+  const repeated = await exerciseRunnerBrowser({
+    ...options,
+    report: duplicate,
+    sidecar: null,
+  });
+  assert.match(repeated.error.message, /report invalid-schema/);
+  assert.equal(repeated.diagnostic.playwright.report.unknown, 2);
+
+  const repeatedJournal = await exerciseRunnerBrowser({
+    ...options,
+    sidecar: journalLines(...events.slice(0, 5), events[4], ...events.slice(5)),
+  });
+  assert.equal(repeatedJournal.diagnostic.results[secondId].status, "unknown");
+  assert.deepEqual(repeatedJournal.diagnostic.playwright.secondary, secondary);
+  assert.equal(repeatedJournal.diagnostic.playwright.evidenceComplete, false);
 });
 
 test("A6: reporter sidecar stays within 1 MiB and marks truncation", async (t) => {
@@ -2080,6 +1783,72 @@ test("A6: reporter sidecar stays within 1 MiB and marks truncation", async (t) =
     JSON.parse(await readFile(reportPath, "utf8")).sidecarTruncated,
     true,
   );
+  const oversized = await exerciseRunnerBrowser({
+    discovery: false,
+    expected: [id],
+    sidecar: "x".repeat(1024 * 1024 + 1),
+  });
+  assert.equal(oversized.diagnostic.results[id].status, "unknown");
+  assert.equal(oversized.diagnostic.playwright.truncated, true);
+  assert.equal(oversized.diagnostic.playwright.evidenceComplete, false);
+});
+
+test("A6: excess failures retain a bounded prefix in the report and journal", async (t) => {
+  const directory = await tempDir(t);
+  const reportPath = join(directory, "report.json");
+  const eventPath = join(directory, "events.jsonl");
+  const reporter = new AcceptanceReporter();
+  const testCase = { tags: [`@case-${id}`, "@phase-functional"] };
+  const priorReport = process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
+  const priorEvents = process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS;
+  t.after(() => {
+    if (priorReport === undefined)
+      delete process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
+    else process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = priorReport;
+    if (priorEvents === undefined)
+      delete process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS;
+    else process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS = priorEvents;
+  });
+  process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
+  process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS = eventPath;
+  reporter.onBegin({}, { allTests: () => [testCase] });
+  reporter.onTestBegin(testCase, { retry: 0 });
+  for (let index = 0; index < 32; index++)
+    reporter.onError({ message: "synthetic global error" });
+  reporter.onTestEnd(testCase, {
+    status: "failed",
+    workerIndex: 0,
+    retry: 0,
+    duration: 1,
+    errors: [],
+    steps: [],
+  });
+  reporter.onError({ message: "later global error" });
+  reporter.onEnd({ status: "failed" });
+
+  const report = JSON.parse(await readFile(reportPath, "utf8"));
+  const sidecar = await readFile(eventPath, "utf8");
+  const options = { discovery: false, expected: [id], sidecar };
+  const normal = await exerciseRunnerBrowser({ ...options, report });
+  assert.equal(normal.diagnostic.playwright.report.state, "valid");
+  assert.equal(normal.diagnostic.playwright.report.failed, 1);
+  assert.equal(normal.diagnostic.playwright.primary.sequence, 1);
+  assert.equal(normal.diagnostic.playwright.secondary.at(-1).sequence, 32);
+  assert.equal(normal.diagnostic.playwright.evidenceComplete, false);
+  assert.equal(normal.diagnostic.playwright.truncated, true);
+
+  const recovery = await exerciseRunnerBrowser(options);
+  assert.equal(recovery.diagnostic.results[id].status, "started");
+  assert.equal(recovery.diagnostic.playwright.truncated, true);
+  assert.equal(recovery.diagnostic.playwright.evidenceComplete, false);
+  assert.deepEqual(
+    recovery.diagnostic.playwright.primary,
+    normal.diagnostic.playwright.primary,
+  );
+  assert.deepEqual(
+    recovery.diagnostic.playwright.secondary,
+    normal.diagnostic.playwright.secondary,
+  );
 });
 
 test("A3: reporter discovery and run contracts pass through the real runner validator", async (t) => {
@@ -2103,14 +1872,10 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
     discovery.tests.map((item) => item.attempts),
     [[], []],
   );
-  assert.deepEqual(discovery.failureEvents, []);
+  assert.deepEqual(discovery.globalErrors, []);
   assert.equal(discovery.lastStarted, null);
-  const source = await readFile(
-    join(root, "frontend", "scripts", "e2e.mjs"),
-    "utf8",
-  );
 
-  const all = await exerciseRunnerBrowser({ source, report: discovery });
+  const all = await exerciseRunnerBrowser({ report: discovery });
   assert.equal(all.error, undefined);
   assert.deepEqual(
     Array.from(all.tests, (item) => item.id),
@@ -2124,7 +1889,6 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
     tests: discovery.tests.filter((item) => item.id === id),
   };
   const filtered = await exerciseRunnerBrowser({
-    source,
     report: filteredReport,
     expected: [id],
   });
@@ -2137,7 +1901,6 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
   assert.equal(filtered.diagnostic.playwright.report.unexecuted, 1);
 
   const sameAsRun = await exerciseRunnerBrowser({
-    source,
     report: discovery,
     discovery: false,
     expected: [id, secondId],
@@ -2166,11 +1929,17 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
       failure: null,
     },
   ];
+  executedReport.lastStarted = secondId;
   const executed = await exerciseRunnerBrowser({
-    source,
     report: executedReport,
     discovery: false,
     expected: [id, secondId],
+    sidecar: journalLines(
+      ...executedReport.tests.flatMap((item) => [
+        { event: "start", id: item.id, retry: 0 },
+        { event: "end", id: item.id, phase: item.phase, ...item.attempts[0] },
+      ]),
+    ),
   });
   assert.equal(executed.error, undefined);
   assert.equal(executed.diagnostic.results[id].executed, true);
@@ -2198,14 +1967,13 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
     { ...structuredClone(discovery), globalErrors: [{ id: null }] },
   ];
   for (const report of malformed) {
-    const result = await exerciseRunnerBrowser({ source, report });
+    const result = await exerciseRunnerBrowser({ report });
     assert.match(result.error.message, /report invalid-schema/);
     assert.equal(result.diagnostic.playwright.primary.kind, "report");
     assert.equal(result.diagnostic.playwright.evidenceCode, "report-invalid");
   }
 
   const mismatch = await exerciseRunnerBrowser({
-    source,
     report: discovery,
     expected: [id, "case-missing"],
   });
@@ -2217,15 +1985,6 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
   failedEventReport.status = "failed";
   failedEventReport.tests[0].id = "auth-prep";
   failedEventReport.tests[0].phase = "auth-prep";
-  failedEventReport.tests[0].attempts = [
-    {
-      status: "failed",
-      executed: true,
-      retry: 0,
-      durationMs: 1,
-      failure: { kind: "assertion" },
-    },
-  ];
   const observation = {
     schema: 1,
     events: [
@@ -2234,17 +1993,16 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
     dropped: false,
     incomplete: false,
   };
-  failedEventReport.failureEvents = [
+  failedEventReport.tests[0].attempts = [
     {
-      id: "auth-prep",
-      kind: "assertion",
       status: "failed",
+      executed: true,
       retry: 0,
-      observation,
+      durationMs: 1,
+      failure: { ...primary({ id: "auth-prep" }), observation, sequence: 1 },
     },
   ];
   const eventPriority = await exerciseRunnerBrowser({
-    source,
     report: failedEventReport,
     expected: ["auth-prep", secondId],
   });
@@ -2255,12 +2013,11 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
   );
 
   const badObservationReport = structuredClone(failedEventReport);
-  badObservationReport.failureEvents[0].observation = {
+  badObservationReport.tests[0].attempts[0].failure.observation = {
     ...observation,
     events: [{ ...observation.events[0], secret: "CANARY_SECRET_ci9" }],
   };
   const badObservation = await exerciseRunnerBrowser({
-    source,
     report: badObservationReport,
     expected: ["auth-prep", secondId],
   });
@@ -2286,7 +2043,6 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
   );
 
   const processFailure = await exerciseRunnerBrowser({
-    source,
     report: discovery,
     outcome: "failed",
   });
@@ -2298,7 +2054,6 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
   assert.equal(processFailure.diagnostic.playwright.primary.exit, 101);
 
   const timeout = await exerciseRunnerBrowser({
-    source,
     report: { status: "passed" },
     outcome: "timeout",
   });
@@ -2348,6 +2103,81 @@ test("A2: actual process runner retains child exit, signal, output limit and can
   const canceled = await canceledPromise;
   assert.equal(canceled.outcome, "cancelled");
   assert.equal(canceled.interruption, "cancelled");
+});
+
+test("process CLI preserves the child error and POSIX signal", async () => {
+  const cli = fileURLToPath(new URL("./e2e-process-cli.mjs", import.meta.url));
+  const invoke = async (command) => {
+    const { stdout } = await run(process.execPath, [cli], {
+      env: {
+        ...process.env,
+        HOLOTES_PROCESS_REQUEST: JSON.stringify({
+          executable: process.execPath,
+          args: ["-e", command],
+          ms: 5000,
+          phase: "synthetic",
+        }),
+      },
+      timeout: 10000,
+    });
+    const { outcome, code, signal, closed } = JSON.parse(stdout);
+    return { outcome, code, signal, closed };
+  };
+  assert.deepEqual(await invoke("process.exit(17)"), {
+    outcome: "failed",
+    code: 17,
+    signal: null,
+    closed: true,
+  });
+  if (process.platform !== "win32") {
+    assert.deepEqual(await invoke('process.kill(process.pid, "SIGTERM")'), {
+      outcome: "signaled",
+      code: null,
+      signal: "SIGTERM",
+      closed: true,
+    });
+  }
+});
+
+test("contract modules import without starting or writing a stand", async (t) => {
+  const directory = await tempDir(t, "holotes-import-");
+  const modules = [
+    "../e2e/scenario.ts",
+    "../e2e/banking-evidence.ts",
+    "./e2e-control.mjs",
+    "./e2e-diagnostics.mjs",
+    "./e2e-ownership.mjs",
+    "./e2e-plan.mjs",
+    "./e2e-platform.mjs",
+    "./e2e-postgres.mjs",
+    "./e2e-process.mjs",
+    "./e2e-reporter.mjs",
+    "./e2e-sql-engine.mjs",
+  ].map((file) => new URL(file, import.meta.url).href);
+  const code = `
+    import assert from "node:assert/strict";
+    import child from "node:child_process";
+    import fs from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const forbidden = () => { throw new Error("unexpected stand side effect"); };
+    child.spawn = forbidden;
+    for (const name of ["appendFile", "mkdir", "mkdtemp", "writeFile"])
+      fs[name] = forbidden;
+    syncBuiltinESMExports();
+    const listeners = process.listenerCount("SIGINT");
+    for (const path of ${JSON.stringify(modules)}) await import(path);
+    assert.equal(process.listenerCount("SIGINT"), listeners);
+  `;
+  const result = await run(
+    process.execPath,
+    ["--input-type=module", "-e", code],
+    {
+      cwd: directory,
+      timeout: 10000,
+    },
+  );
+  assert.equal(result.stdout, "");
+  assert.deepEqual(await readdir(directory), []);
 });
 
 test("C4/A6: safe files reject symlinks, oversized input and stale destinations", async (t) => {
@@ -2458,7 +2288,7 @@ async function runComposeProjection(
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
 $script:ciPhase='foundation'; $script:ciPrimary=$null; $script:ciPrimaryProcess=$null; $script:ciFailurePhase=$null
-$script:ciReport=$null; $script:ciWriteFailed=$false; $script:ciHealth=$null; $script:ciExpectedStatus=$null; $script:ciActualStatus=$null
+$postgresResults=[ordered]@{}; $script:ciWriteFailed=$false; $script:ciHealth=$null; $script:ciExpectedStatus=$null; $script:ciActualStatus=$null
 $scratch=$env:HOLOTES_SCRATCH; $project='holotes-check-abcdef123456'; $OnlyRustPostgres=$false
 $VerifyImage='${digest}'; $BackendImage=$null; $started=$true; $verified=$true; $cleanupClock=$null
 $operations=[Collections.Generic.List[object]]::new(); $owned=[Collections.Generic.List[object]]::new(); $cleanupErrors=[Collections.Generic.List[string]]::new()
@@ -2478,7 +2308,8 @@ if ($script:ciWriteFailed) { throw 'projection write failed' }
 `;
   const resultValue = await runPowerShell(script, {
     HOLOTES_RUNNER: powershellRunner,
-    HOLOTES_FUNCTIONS: "New-CiPrimary,Write-CiDiagnostic",
+    HOLOTES_FUNCTIONS:
+      "New-CiPrimary,Get-PostgresTestReport,Write-CiDiagnostic",
     HOLOTES_SCRATCH: directory,
     HOLOTES_RESULT: input,
     HOLOTES_OPERATIONS: String(operationCount),
@@ -2579,75 +2410,386 @@ if ($env:HOLOTES_PROCESS_REQUEST -cne 'keep-this-value') { throw 'bridge environ
   assert.equal(result.stderr, "child-stderr");
 });
 
-test("B4/B5: actual PostgreSQL projection emits only the exact verified success lines", async () => {
-  const cargo =
-    "running 1 test\ntest postgres_foundation ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s\nprivate-canary-should-not-be-forwarded\n";
+test("C1: PowerShell receives only the verified artifact ID through the process bridge", async (t) => {
+  const directory = await tempDir(t, "holotes-artifact-pwsh-");
+  const backend = join(directory, "backend");
+  const scratch = join(backend, "scratch");
+  const scripts = join(directory, "frontend", "scripts");
+  await Promise.all([
+    mkdir(scratch, { recursive: true }),
+    mkdir(scripts, { recursive: true }),
+  ]);
+  await writeFile(
+    join(scripts, "e2e.mjs"),
+    [
+      'import assert from "node:assert/strict";',
+      "import { writeArtifactResult } from " +
+        JSON.stringify(new URL("./e2e-diagnostics.mjs", import.meta.url).href) +
+        ";",
+      "const expected = process.env.HOLOTES_E2E_VERIFY_IMAGE;",
+      'assert.equal(process.argv[2], expected ? "--verify-artifact=verify" : "--prepare=verify");',
+      'assert.equal(process.env.HOLOTES_E2E_EXPECT_ENGINE_ID, "fixture-engine");',
+      "assert.ok(!process.env.RUNNER_TEMP);",
+      'console.log("Artifact runtime sha256:foreign (built)");',
+      'console.error("' + privateCanary + '");',
+      'await writeArtifactResult(process.env.HOLOTES_E2E_ARTIFACT_RESULT_DIR, "verify", {',
+      "  id: process.env.RESULT_ID, state: process.env.RESULT_STATE,",
+      "});",
+    ].join("\n"),
+  );
+  const script =
+    loadRunnerFunctions() +
+    String.raw`
+Set-StrictMode -Version Latest; $ErrorActionPreference='Stop'
+$root=$env:HOLOTES_FIXTURE_ROOT; $scratch=Join-Path $root 'scratch'
+$node=(Get-Command node -CommandType Application | Select-Object -First 1).Source
+$bridge=$env:HOLOTES_BRIDGE; $cleanupClock=$null
+$cleanupErrors=[Collections.Generic.List[string]]::new(); $names=@(); $script:ciPhase='engine'
+$Docker='docker'; $Context='default'; $env:RUNNER_TEMP='restore-this-value'
+try { $result=Use-Artifact 'verify' $env:EXPECTED_ID 'fixture-engine' }
+catch { $result=$_.Exception.Message }
+if ($env:RUNNER_TEMP -cne 'restore-this-value') { throw 'verifier environment not restored' }
+[Console]::Out.Write($result)
+`;
+  for (const [expected, resultId, state, success] of [
+    [verifyId, verifyId, "available", true],
+    [verifyId, runtimeId, "available", false],
+    [verifyId, verifyId, "built", false],
+    ["", verifyId, "built", true],
+    ["", verifyId, "available", false],
+  ]) {
+    const result = await runPowerShell(script, {
+      HOLOTES_RUNNER: powershellRunner,
+      HOLOTES_FUNCTIONS: "Get-CiPhase,Safe-Text,Invoke-Bounded,Use-Artifact",
+      HOLOTES_FIXTURE_ROOT: backend,
+      HOLOTES_BRIDGE: join(root, "frontend", "scripts", "e2e-process-cli.mjs"),
+      EXPECTED_ID: expected,
+      RESULT_ID: resultId,
+      RESULT_STATE: state,
+    });
+    assert.doesNotMatch(
+      result.stdout + result.stderr,
+      /PRIVATE_CI_CHILD_9371|Artifact runtime/,
+    );
+    if (success) assert.equal(result.stdout, verifyId);
+    else
+      assert.match(
+        result.stdout,
+        /Artifact (?:verify-artifact|prepare) failed \(failed, exit 1\)/,
+      );
+  }
+});
+
+const postgresDefault = [
+  "postgres_foundation",
+  "postgres_identity",
+  "postgres_banking",
+  "paired_session_isolation",
+];
+const postgresFresh = ["tz_fresh", "tz_miss", "tz_success", "tz_refresh"];
+
+async function runPostgresSeries(
+  t,
+  { profile = "", bulk = "", fault = "", group = "" } = {},
+) {
+  const directory = await tempDir(t, "holotes-postgres-series-");
   const script = `${loadRunnerFunctions()}
 Set-StrictMode -Version Latest; $ErrorActionPreference='Stop'
-$DbContainer='db-id'; $script:db='db-id'; $TimeZoneCase=$null; $VerifyImage='${digest}'; $scratch=$env:HOLOTES_SCRATCH
-$owned=[Collections.Generic.List[object]]::new(); $script:ciPrimary=$null; $script:ciPrimaryProcess=$null; $script:ciReport=$null; $script:ciPhase='foundation'
-function Set-CiPhase([string]$Phase) { $script:ciPhase=$Phase }
-function Admin-Sql { return '' }; function Db-Sql { return '' }; function Compose { return '' }; function Start-Database {}
-function Assert-PinnedEngine {}
-function Engine {}
-function Invoke-Probe([string[]]$Arguments,[int]$Ms,[string]$FailureName) {
-    if ($FailureName -eq 'paired_session_isolation') {
-        Assert ($Arguments -contains 'HOLOTES_TEST_DB_PORT=5433' -and $Arguments -contains 'HOLOTES_TEST_PEER_PORT=5434') 'Missing paired clusters'
-    }
-    return $env:HOLOTES_CARGO_OUTPUT.Replace('postgres_foundation',$FailureName)
+. $env:HOLOTES_TEST_PLAN
+$script:db='db-id'; $TimeZoneCase=$env:HOLOTES_PROFILE; $BulkCase=$env:HOLOTES_BULK; $VerifyImage='${digest}'; $scratch=$env:HOLOTES_SCRATCH
+$owned=[Collections.Generic.List[object]]::new(); $operations=[Collections.Generic.List[object]]::new()
+$cleanupErrors=[Collections.Generic.List[string]]::new(); $seen=[Collections.Generic.List[string]]::new()
+$postgresResults=[ordered]@{}; foreach ($name in Get-PostgresTestPlan "$TimeZoneCase$BulkCase") { $postgresResults[$name]=$null }
+$script:ciPrimary=$null; $script:ciPrimaryProcess=$null; $script:ciFailurePhase=$null; $script:ciPhase='foundation'
+$script:ciHealth=$null; $script:ciExpectedStatus=$null; $script:ciActualStatus=$null
+$project='test-series'; $Docker='unused'; $prefix=@(); $runLabel='owned=stub'
+function Admin-Sql([string]$Query) {
+    if ($env:HOLOTES_FAULT -eq 'database') { throw 'Synthetic database unavailable' }
+    if ($Query -match '^CREATE DATABASE ([a-z_]+)') { $seen.Add("db:$($Matches[1])") }
 }
-Test-RustPostgres 'db-id'
+function Db-Sql {}; function Start-Database {}; function Write-Ownership {}
+function Compose { $seen.Add('restart') }
+function Owned-Container { $script:db }
+function Assert-PinnedEngine {}
+function Safe-Text([string]$Text) { $Text }
+function Invoke-Bounded([string]$Executable, [string[]]$Arguments, [string]$Phase) {
+    $result=@{outcome='passed';code=0;closed=$true;signal=$null;durationMs=2;stdout='';stderr=''}
+    if ($Arguments -contains '--list') {
+        $name=$Arguments[$Arguments.IndexOf('postgres')+1]
+        Assert ($Arguments -contains '--ignored' -and $Arguments -contains '--exact') 'Broad Cargo listing'
+        $seen.Add("list:$name")
+        $result.stdout=@("$($name): test",'','1 test, 0 benchmarks','') -join [char]10
+        switch ($env:HOLOTES_FAULT) {
+            'list-empty' { $result.stdout='0 tests, 0 benchmarks' }
+            'list-duplicate' { $result.stdout+="$($name): test" }
+            'list-extra' { $result.stdout+='unexpected: test' }
+            'list-foreign' { $result.stdout=$result.stdout.Replace($name,'foreign_test') }
+        }
+        return $result
+    }
+    if ($Phase -like 'Cargo test *') {
+        $name=$Phase.Substring('Cargo test '.Length)
+        $seen.Add($name)
+        if ($name -eq 'paired_session_isolation') {
+            Assert ($Arguments -contains 'HOLOTES_TEST_DB_PORT=5433' -and $Arguments -contains 'HOLOTES_TEST_PEER_PORT=5434') 'Missing paired clusters'
+        }
+        $row="test $name ... ok"
+        $summary='test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s'
+        $result.stdout=@($row,$summary,'private-canary','') -join [char]10
+        if ($name -eq $env:HOLOTES_GROUP) {
+            switch ($env:HOLOTES_FAULT) {
+                'zero' { $result.stdout='test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.12s' }
+                'duplicate' { $result.stderr=@($row,$summary) -join [char]10 }
+                'extra-summary' { $result.stdout+="test result: FAILED. 0 passed; 1 failed;" }
+                'foreign' { $result.stdout=$result.stdout.Replace($name,'foreign_test') }
+                'exit' { $result.code=101; $result.outcome='failed' }
+                'failure' {
+                    $result.code=101; $result.outcome='failed'
+                    $result.stdout=@("test $name ... FAILED",'test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s') -join [char]10
+                }
+                'unknown' { $result.outcome='timeout'; $result.code=$null; $result.closed=$false }
+            }
+        }
+    }
+    if ($Arguments -contains 'pg_ctl') {
+        $seen.Add("stop:$($Arguments[$Arguments.IndexOf('-D')+1])")
+        if ($env:HOLOTES_FAULT -eq 'stop' -and $Arguments -contains '/tmp/paired-5433') {
+            $result.outcome='failed'; $result.code=1
+        }
+    }
+    $result
+}
+$lines=[Collections.Generic.List[string]]::new()
+$errorKind=$null
+try { Test-RustPostgres 'db-id' | ForEach-Object { $lines.Add($_) } }
+catch { $errorKind=$_.Exception.Message }
+$result=@{report=(Get-PostgresTestReport); lines=@($lines.ToArray()); error=$errorKind; seen=@($seen.ToArray()); primary=$script:ciPrimary; cleanupErrors=@($cleanupErrors.ToArray()); unknownOperations=@($operations | Where-Object { $_.State -eq 'unknown' }).Count; local=@(Get-PostgresTestPlan 'Local')}
+ConvertTo-Json -InputObject $result -Depth 10 -Compress
 `;
   const { stdout } = await runPowerShell(script, {
     HOLOTES_RUNNER: powershellRunner,
-    HOLOTES_FUNCTIONS: "Assert,Test-RustPostgres",
-    HOLOTES_SCRATCH: tmpdir(),
-    HOLOTES_CARGO_OUTPUT: cargo,
+    HOLOTES_FUNCTIONS:
+      "Assert,Set-CiPhase,Get-CiPhase,New-CiPrimary,Get-PostgresTestReport,Engine,Invoke-Probe,Test-RustPostgres",
+    HOLOTES_TEST_PLAN: join(root, "backend/infra/postgres-test-plan.ps1"),
+    HOLOTES_SCRATCH: directory,
+    HOLOTES_PROFILE: profile,
+    HOLOTES_BULK: bulk,
+    HOLOTES_FAULT: fault,
+    HOLOTES_GROUP: group,
   });
-  assert.equal(
-    stdout.replaceAll("\r\n", "\n").split("\n").filter(Boolean).join("\n") +
-      "\n",
-    ["postgres_foundation", "paired_session_isolation"]
-      .map(
-        (name) =>
-          `test ${name} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s\n`,
-      )
-      .join(""),
-  );
   assert.doesNotMatch(stdout, /private-canary/);
+  return JSON.parse(stdout);
+}
+
+test("Required bulk profiles list and run exactly one full Rust ID on a fresh database", async (t) => {
+  const contract = "identity::banking::bulk_import::bulk_contract";
+  const rollback = "identity::banking::bulk_import::bulk_rollback";
+  for (const [bulk, id] of [
+    ["Contract", contract],
+    ["Rollback", rollback],
+  ]) {
+    const result = await runPostgresSeries(t, { bulk });
+    assert.equal(result.error, null);
+    assert.deepEqual(result.seen, [
+      "db:holotes_foundation_test",
+      `list:${id}`,
+      id,
+    ]);
+    assert.equal(result.report.lastStarted, id);
+    assert.equal(result.report.passed, 1);
+    assert.equal(result.report.selected, 1);
+    assert.doesNotThrow(() =>
+      validateDiagnostic(
+        diagnostic({
+          stage: "compose",
+          phase: "foundation",
+          report: result.report,
+        }),
+      ),
+    );
+    assert.throws(
+      () => validateDiagnostic(diagnostic({ report: result.report })),
+      /invalid-diagnostic-schema/,
+    );
+  }
+  for (const fault of [
+    "list-empty",
+    "list-duplicate",
+    "list-extra",
+    "list-foreign",
+  ]) {
+    const result = await runPostgresSeries(t, { bulk: "Contract", fault });
+    assert.match(
+      result.error,
+      /Expected exactly one listed ignored Cargo test/,
+    );
+    assert.deepEqual(result.seen, [
+      "db:holotes_foundation_test",
+      `list:${contract}`,
+    ]);
+    assert.deepEqual(result.report.unexecutedIds, [contract]);
+    assert.equal(result.report.passed, 0);
+  }
+  const skipped = await runPostgresSeries(t, {
+    bulk: "Rollback",
+    fault: "zero",
+    group: rollback,
+  });
+  assert.match(skipped.error, /unambiguous Cargo result/);
+  assert.equal(skipped.report.passed, 0);
 });
 
-const runnerSource = () =>
-  readFile(new URL("./e2e.mjs", import.meta.url), "utf8");
+test("PostgreSQL profiles select independent databases, paired and ordered time-zone phases", async (t) => {
+  const standard = await runPostgresSeries(t);
+  assert.equal(standard.error, null);
+  assert.deepEqual(standard.seen, [
+    "db:holotes_foundation_test",
+    "postgres_foundation",
+    "db:holotes_identity_test",
+    "postgres_identity",
+    "db:holotes_banking_test",
+    "postgres_banking",
+    "paired_session_isolation",
+    "stop:/tmp/paired-5433",
+    "stop:/tmp/paired-5434",
+  ]);
+  assert.deepEqual(standard.local, postgresDefault.slice(0, 3));
+  assert.equal(standard.report.selected, 4);
+  assert.equal(standard.report.passed, 4);
+  assert.equal(standard.report.unexecuted, 0);
+  assert.deepEqual(
+    standard.lines,
+    postgresDefault.flatMap((name) => [
+      `test ${name} ... ok`,
+      "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 11 filtered out; finished in 0.12s",
+    ]),
+  );
+  const fresh = await runPostgresSeries(t, { profile: "Fresh" });
+  assert.deepEqual(fresh.seen, [
+    "db:holotes_foundation_test",
+    postgresFresh[0],
+    "restart",
+    postgresFresh[1],
+    "restart",
+    postgresFresh[2],
+    "restart",
+    postgresFresh[3],
+  ]);
+  assert.equal(fresh.report.passed, 4);
+  const upgrade = await runPostgresSeries(t, { profile: "Upgrade" });
+  assert.deepEqual(upgrade.seen, [
+    "db:holotes_foundation_test",
+    "tz_empty_upgrade",
+  ]);
+  assert.equal(upgrade.report.passed, 1);
+});
+
+test("PostgreSQL rejects empty, duplicate, foreign and contradictory Cargo results", async (t) => {
+  for (const fault of [
+    "zero",
+    "duplicate",
+    "extra-summary",
+    "foreign",
+    "exit",
+  ]) {
+    const value = await runPostgresSeries(t, {
+      fault,
+      group: "postgres_identity",
+    });
+    assert.match(value.error, /unambiguous Cargo result/);
+    assert.equal(value.primary.test, "postgres_identity");
+    assert.equal(value.primary.operation, "cargo-result-mismatch");
+    assert.equal(value.report.state, "invalid-schema");
+    assert.equal(value.report.executed, 1);
+    assert.equal(value.report.unknown, 1);
+    assert.deepEqual(value.report.unexecutedIds, postgresDefault.slice(1));
+  }
+});
+
+test("PostgreSQL records middle failures and only continues independent groups", async (t) => {
+  const independent = await runPostgresSeries(t, {
+    fault: "failure",
+    group: "postgres_identity",
+  });
+  assert.match(independent.error, /series failed/);
+  assert.equal(independent.primary.test, "postgres_identity");
+  assert.equal(independent.report.executed, 4);
+  assert.equal(independent.report.passed, 3);
+  assert.equal(independent.report.failed, 1);
+  assert.deepEqual(
+    independent.report.failures.map(({ id }) => id),
+    ["postgres_identity"],
+  );
+  assert.equal(independent.report.lastStarted, "paired_session_isolation");
+  const projection = await runComposeProjection(t);
+  projection.report = independent.report;
+  assert.doesNotThrow(() => validateDiagnostic(projection));
+  assert.throws(() =>
+    validateDiagnostic({
+      ...projection,
+      report: { ...projection.report, selected: 1 },
+    }),
+  );
+
+  const dependent = await runPostgresSeries(t, {
+    profile: "Fresh",
+    fault: "failure",
+    group: "tz_miss",
+  });
+  assert.match(dependent.error, /series failed/);
+  assert.equal(dependent.report.executed, 2);
+  assert.deepEqual(dependent.report.unexecutedIds, postgresFresh.slice(2));
+  assert.equal(dependent.report.unknown, 0);
+});
+
+test("PostgreSQL stops for unavailable databases, unknown Docker operations and failed cluster stops", async (t) => {
+  const database = await runPostgresSeries(t, { fault: "database" });
+  assert.match(database.error, /database unavailable/);
+  assert.equal(database.report.executed, 0);
+  assert.deepEqual(database.report.unexecutedIds, postgresDefault);
+
+  const docker = await runPostgresSeries(t, {
+    fault: "unknown",
+    group: "postgres_identity",
+  });
+  assert.match(docker.error, /timeout/);
+  assert.equal(docker.unknownOperations, 1);
+  assert.equal(docker.report.unknown, 1);
+  assert.deepEqual(docker.report.unexecutedIds, postgresDefault.slice(1));
+
+  const stop = await runPostgresSeries(t, { fault: "stop" });
+  assert.match(stop.error, /stop failed/);
+  assert.equal(stop.report.executed, 4);
+  assert.deepEqual(stop.seen.slice(-2), [
+    "stop:/tmp/paired-5433",
+    "stop:/tmp/paired-5434",
+  ]);
+  assert.deepEqual(stop.cleanupErrors, [
+    "Paired PostgreSQL stop unconfirmed on port 5433",
+  ]);
+});
 
 test("Runner evidence D1: successful stop command cannot hide an abnormal exit", async () => {
   const id = "a".repeat(64);
   const diagnostic = {};
   let running = true;
-  const stop = runInNewContext(
-    `(${runnerFunction(await runnerSource(), "stopScenarioServer")})`,
-    {
-      diagnostic,
-      id,
-      docker: {},
-      engine: {},
-      options: {},
-      performance,
-      assertEngine: () => {},
-      stage: () => ({ deadline: performance.now() + 10000 }),
-      measured: (_owner, _phase, _budget, action) => action(),
-      beginPhase: () => () => {},
-      boundedCompose: () => {
-        running = false;
-      },
-      engineCommand: (_budget, [cmd]) => {
-        if (cmd === "ps") return id;
-        assert.equal(cmd, "inspect");
-        return id + (running ? " running 0 42" : " exited 137 0");
-      },
+  const controller = createScenarioLifecycle({
+    id,
+    diagnostic,
+    verifyEngine: () => {},
+    boundedCompose: () => {
+      running = false;
     },
+    engineCommand: (_budget, [cmd]) => {
+      if (cmd === "ps") return id;
+      assert.equal(cmd, "inspect");
+      return id + (running ? " running 0 42" : " exited 137 0");
+    },
+  });
+  await assert.rejects(
+    controller.requireGracefulStop(stage(20000), id),
+    /Unconfirmed graceful shutdown/,
   );
-  await stop({ deadline: performance.now() + 20000 }, id);
   const record = diagnostic.backendStops.at(-1);
   assert.equal(record.observed[0].exitCode, 137);
   assert.equal(record.graceful, false);
@@ -2675,7 +2817,6 @@ test("Runner evidence D2: loss of primary report preserves completed and unfinis
   reporter.onTestEnd(reporter.tests[0].test, result);
   reporter.onTestBegin(reporter.tests[1].test, result);
   const { diagnostic, error } = await exerciseRunnerBrowser({
-    source: await runnerSource(),
     discovery: false,
     expected,
     report: null,
@@ -2690,14 +2831,65 @@ test("Runner evidence D2: loss of primary report preserves completed and unfinis
   assert.equal(diagnostic.playwright.report.unexecuted, 0);
 });
 
+test(
+  "Runner evidence D2: SIGKILL before the reporter finalizes retains the committed journal prefix",
+  {
+    skip: process.platform === "win32",
+  },
+  async () => {
+    const expected = [id, "case-started", "case-unseen"];
+    const reporterModule = new URL("./e2e-reporter.mjs", import.meta.url).href;
+    const script = `
+    import AcceptanceReporter from ${JSON.stringify(reporterModule)};
+    const reporter = new AcceptanceReporter();
+    const tests = process.argv.slice(1).map((id) => ({
+      tags: ["@case-" + id, "@phase-functional"],
+    }));
+    reporter.onBegin({}, { allTests: () => tests });
+    reporter.onTestBegin(tests[0], { retry: 0 });
+    reporter.onTestEnd(tests[0], {
+      status: "failed", workerIndex: 0, retry: 0, duration: 2, errors: [], steps: [],
+    });
+    reporter.onTestBegin(tests[1], { retry: 0 });
+    process.kill(process.pid, "SIGKILL");
+  `;
+    const result = await exerciseRunnerBrowser({
+      discovery: false,
+      expected,
+      runProcess: (_executable, _command, options, budget) =>
+        execute(
+          process.execPath,
+          ["--input-type=module", "-e", script, ...expected],
+          options,
+          budget,
+          "synthetic reporter kill",
+        ),
+    });
+    const { playwright, results } = result.diagnostic;
+    assert.ok(result.error);
+    assert.equal(playwright.process.signal, "SIGKILL");
+    assert.equal(playwright.report.state, "missing");
+    assert.deepEqual(
+      expected.map((id) => results[id].status),
+      ["failed", "started", "unknown"],
+    );
+    assert.equal(playwright.primary.kind, "process");
+    assert.deepEqual(
+      playwright.secondary.map(({ id, sequence }) => [id, sequence]),
+      [[expected[0], 1]],
+    );
+    assert.equal(playwright.evidenceComplete, false);
+  },
+);
+
 test("Runner evidence D2: import requires a matching, intact attempt", async (t) => {
   const id = "case-one";
+  const start = { event: "start", id, retry: 0 };
   const options = {
-    source: await runnerSource(),
     discovery: false,
     phase: "import",
     expected: [id],
-    sidecar: JSON.stringify({ event: "start", id, retry: 0 }) + "\n",
+    sidecar: journalLines(start),
   };
   const item = {
     id,
@@ -2716,14 +2908,35 @@ test("Runner evidence D2: import requires a matching, intact attempt", async (t)
     status: "passed",
     tests: [item],
     globalErrors: [],
-    failureEvents: [],
     lastStarted: id,
     collectionFailed: false,
     sidecarTruncated: false,
   };
-  const valid = await exerciseRunnerBrowser({ ...options, report });
+  const end = { event: "end", id, phase: "import", ...item.attempts[0] };
+  const valid = await exerciseRunnerBrowser({
+    ...options,
+    report,
+    sidecar: journalLines(start, end),
+  });
   assert.ifError(valid.error);
   assert.equal(valid.diagnostic.results[id].status, "passed");
+
+  const tornJournal = journalLines(start) + JSON.stringify(end);
+  const torn = await exerciseRunnerBrowser({
+    ...options,
+    report,
+    sidecar: tornJournal,
+  });
+  assert.ok(torn.error);
+  assert.equal(torn.diagnostic.playwright.evidenceComplete, false);
+  assert.equal(torn.diagnostic.playwright.evidenceCode, "sidecar-incomplete");
+  const recoveredTorn = await exerciseRunnerBrowser({
+    ...options,
+    sidecar: tornJournal,
+  });
+  assert.equal(recoveredTorn.diagnostic.results[id].status, "started");
+  assert.equal(recoveredTorn.diagnostic.playwright.report.passed, 0);
+  assert.equal(recoveredTorn.diagnostic.playwright.evidenceComplete, false);
 
   for (const [name, entry] of [
     ["wrong phase", { ...item, phase: "functional" }],
@@ -2743,11 +2956,9 @@ test("Runner evidence D2: import requires a matching, intact attempt", async (t)
 });
 
 test("Runner evidence D4: workload phase and counts survive public save", async (t) => {
-  const source = await runnerSource();
   for (const phase of ["functional", "import", "rules", "clear"]) {
     await t.test(phase, async () => {
       const { diagnostic, error, saved } = await exerciseRunnerBrowser({
-        source,
         discovery: false,
         phase,
         expected: ["case-one", "case-two"],
@@ -2793,22 +3004,20 @@ async function readinessProbe(
     elapsed = 0;
   const events = [];
   const diagnostic = {};
-  const signal = { aborted: false };
+  const controller = new AbortController();
+  const { signal } = controller;
   const budget = { signal, deadline: pendingBudgetMs };
   const owner = {};
-  const wait = runInNewContext(
-    `(${runnerFunction(await runnerSource(), "waitReady")})`,
-    {
+  const run = () =>
+    waitReady("clone", "image", budget, owner, {
       diagnostic,
-      process: { platform },
-      origin: "https://localhost",
-      webContainer: "web",
-      dbContainer: "db",
-      engine: { id: "engine" },
-      docker: {},
-      options: {},
-      dockerArgs: (a) => a,
-      stage: () => ({}),
+      linux: platform === "linux",
+      currentBinding: () => ({
+        origin: "https://localhost",
+        web: "web",
+        db: "db",
+        engine: "engine",
+      }),
       resolveWebPort: () => {},
       engineCommand: () => {
         events.push("ca");
@@ -2834,7 +3043,7 @@ async function readinessProbe(
           ],
         };
       },
-      serverNetworkReadiness: (_container, _networks, parent) => {
+      networkReadiness: (_container, _networks, parent) => {
         assert.equal(platform, "linux");
         assert.equal(parent.deadline, pendingBudgetMs);
         assert.equal(parent.signal, signal);
@@ -2848,23 +3057,23 @@ async function readinessProbe(
         events.push("sql");
         return "t";
       },
-      delay: async (ms) => {
+      pause: async (ms) => {
         events.push(ms);
         elapsed += ms;
-        signal.aborted ||= cancelOnDelay || elapsed >= budget.deadline;
+        if (cancelOnDelay || elapsed >= budget.deadline) controller.abort();
       },
-      trustedHealth: (url, ca, inheritedSignal) => {
+      health: (url, ca, inheritedSignal) => {
         events.push("https");
         assert.equal(url, "https://localhost/health/ready");
         assert.equal(ca, "ca");
         assert.equal(inheritedSignal, signal);
         const response = responses[Math.min(calls++, responses.length - 1)];
-        if (cancel) signal.aborted = true;
+        if (cancel) controller.abort();
         if (response instanceof Error) throw response;
         status = response.status ?? 200;
         return { ...ready, ...response };
       },
-      execute: () => {
+      readLog: () => {
         events.push("logs");
         return {
           outcome: "passed",
@@ -2875,10 +3084,9 @@ async function readinessProbe(
           stderr: "",
         };
       },
-    },
-  );
+    });
   return {
-    run: () => wait("clone", "image", budget, owner),
+    run,
     calls: () => calls,
     events,
     diagnostic,
@@ -3007,48 +3215,53 @@ test("ARCH 14: invalid or changed Linux readiness and pending exhaustion deny ad
   }
 });
 
-test("Runner evidence R3: optional account setup shares the deadline and retains independent cleanup", async () => {
-  const source = await readFile(join(root, "frontend/e2e/scenario.ts"), "utf8");
-  const phases = source.slice(
-    source.indexOf("async function fixturePhase"),
-    source.indexOf("export const test"),
-  );
-  const fixtures = source.slice(
-    source.indexOf("  scenarioOwner: ["),
-    source.lastIndexOf("});"),
-  );
-  const { outputText } = ts.transpileModule(`${phases}\n({${fixtures}})`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022 },
+test("Runner evidence R3: optional account setup shares the deadline and retains independent cleanup", async (t) => {
+  for (const [name, value] of Object.entries({
+    HOLOTES_E2E_CONTROL: "http://localhost",
+    HOLOTES_E2E_CONTROL_TOKEN: "synthetic",
+    HOLOTES_E2E_PROJECT: "synthetic",
+    HOLOTES_E2E_ENGINE_ID: "engine",
+  })) {
+    const current = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (current === undefined) delete process.env[name];
+      else process.env[name] = current;
+    });
+  }
+  let now, events, cleanup;
+  const containers = { server: sha, web: "b".repeat(64), db: "c".repeat(64) };
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(console, "info", (_, json) => events.push(JSON.parse(json)));
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    const op = new URL(url).pathname.slice(1);
+    let response = { epoch: 1 };
+    if (op === "close")
+      cleanup.push(Number(headers["x-holotes-control-budget-ms"]));
+    else if (op !== "begin") {
+      assert.equal(op, "open");
+      now = 56000;
+      response = {
+        containers,
+        handle: {
+          ...containers,
+          generation: "generation",
+          runId: "synthetic",
+          engineId: "engine",
+          epoch: 2,
+          role: "holotes_e2e_observer",
+          database: "holotes_e2e_abcdef123456",
+          image: digest,
+        },
+      };
+    }
+    return { ok: true, json: async () => response };
   });
   for (const accounts of [false, true]) {
-    let now = 0;
-    const events = [],
-      cleanup = [];
-    const containers = { server: sha, web: "b".repeat(64), db: "c".repeat(64) };
-    const { scenarioOwner, scenario } = runInNewContext(outputText, {
-      activeHandle: undefined,
-      randomUUID: () => "generation",
-      performance: { now: () => now },
-      process: { env: { HOLOTES_E2E_CONTROL: "synthetic" } },
-      console: { info: (_, json) => events.push(JSON.parse(json)) },
-      control: (op, generation, deadline) => {
-        if (op === "begin") return { epoch: 1 };
-        if (op === "close") return cleanup.push(deadline - now);
-        assert.equal(op, "open");
-        now = 56000;
-        return {
-          containers,
-          handle: {
-            ...containers,
-            generation,
-            epoch: 2,
-            role: "holotes_e2e_observer",
-            database: "holotes_e2e_abcdef123456",
-            image: digest,
-          },
-        };
-      },
-    });
+    now = 0;
+    events = [];
+    cleanup = [];
+    const { scenarioOwner, scenario } = scenarioFixtures(() => "generation");
     const browser = {
       contexts: () => [],
       newContext: () => ({
@@ -3081,7 +3294,7 @@ test("Runner evidence R3: optional account setup shares the deadline and retains
     if (accounts) await assert.rejects(run, /navigation timeout/);
     else await run;
     assert.equal(used, !accounts);
-    assert.deepEqual(cleanup, accounts ? ["context", 55000] : [55000]);
+    assert.deepEqual(cleanup, accounts ? ["context", 53000] : [53000]);
     if (accounts)
       assert.ok(
         events.some(

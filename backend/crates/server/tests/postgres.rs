@@ -118,6 +118,13 @@ fn c2_r04_03_business_oracle_rejects_row_and_relationship_corruption() {
 }
 
 fn database(role: DatabaseRole) -> DatabaseConfig {
+    database_in(role, "holotes_foundation_test")
+}
+
+const IDENTITY_TEST_DB: &str = "holotes_identity_test";
+const BANKING_TEST_DB: &str = "holotes_banking_test";
+
+fn database_in(role: DatabaseRole, name: &str) -> DatabaseConfig {
     let port: u16 = std::env::var("HOLOTES_TEST_DB_PORT")
         .expect("explicit test port")
         .parse()
@@ -125,7 +132,7 @@ fn database(role: DatabaseRole) -> DatabaseConfig {
     DatabaseConfig {
         host: "127.0.0.1".into(),
         port,
-        database: "holotes_foundation_test".into(),
+        database: name.into(),
         password: std::env::var(match role {
             DatabaseRole::Runtime => "HOLOTES_DB_RUNTIME_PASSWORD",
             DatabaseRole::Migrator => "HOLOTES_DB_MIGRATOR_PASSWORD",
@@ -210,17 +217,21 @@ async fn paired_session_isolation() {
     c.principal(&renewed).await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "requires a freshly bootstrapped disposable loopback PostgreSQL cluster"]
-async fn postgres_foundation() {
-    let config = HttpConfig {
+fn test_http_config() -> HttpConfig {
+    HttpConfig {
         public: "127.0.0.1:8080".parse().unwrap(),
         internal: None,
         max_body_bytes: 4096,
         request_timeout: Duration::from_secs(8),
         readiness_timeout: Duration::from_secs(3),
         shutdown_timeout: Duration::from_secs(1),
-    };
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a freshly bootstrapped disposable loopback PostgreSQL cluster"]
+async fn postgres_foundation() {
+    let config = test_http_config();
     let runtime = database(DatabaseRole::Runtime).pool(DatabaseRole::Runtime);
     let migration = database(DatabaseRole::Migrator).pool(DatabaseRole::Migrator);
     let router = public_router(
@@ -735,9 +746,36 @@ async fn postgres_foundation() {
         response("/health/ready").await.unwrap().status(),
         StatusCode::OK
     );
-    let concurrent_migration = database(DatabaseRole::Migrator).pool(DatabaseRole::Migrator);
-    let observer = database(DatabaseRole::Migrator).pool(DatabaseRole::Migrator);
-    identity::exercise(&config, runtime, migration, concurrent_migration, observer).await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh holotes_identity_test database on a disposable loopback cluster"]
+async fn postgres_identity() {
+    let runtime = database_in(DatabaseRole::Runtime, IDENTITY_TEST_DB).pool(DatabaseRole::Runtime);
+    let migrator = database_in(DatabaseRole::Migrator, IDENTITY_TEST_DB);
+    let migration = migrator.pool(DatabaseRole::Migrator);
+    migrate(&migration)
+        .await
+        .expect("initialize identity schema");
+    identity::exercise(
+        runtime,
+        migration,
+        migrator.pool(DatabaseRole::Migrator),
+        migrator.pool(DatabaseRole::Migrator),
+    )
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "requires a fresh holotes_banking_test database on a disposable loopback cluster"]
+async fn postgres_banking() {
+    let runtime = database_in(DatabaseRole::Runtime, BANKING_TEST_DB).pool(DatabaseRole::Runtime);
+    let migrator = database_in(DatabaseRole::Migrator, BANKING_TEST_DB);
+    let migration = migrator.pool(DatabaseRole::Migrator);
+    migrate(&migration)
+        .await
+        .expect("initialize banking schema");
+    identity::exercise_banking(runtime, migration, migrator.pool(DatabaseRole::Migrator)).await;
 }
 
 async fn assert_schema(db: &sqlx::PgPool, runtime: &sqlx::PgPool, version: i64) {

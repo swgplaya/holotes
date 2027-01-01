@@ -3,9 +3,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { getEventListeners } from "node:events";
-import { declarations } from "./e2e-test-declarations.mjs";
+import { boundedSql } from "./e2e-postgres.mjs";
+import { multiplexed, socketFor } from "./e2e-sql-engine.mjs";
 import { stage } from "./e2e-process.mjs";
-import { ControlConflict } from "./e2e-control.mjs";
+import { ControlConflict, scenarioSql } from "./e2e-control.mjs";
 import {
   ipcEngine,
   fixtureOwner,
@@ -22,43 +23,25 @@ async function setup(t) {
   const f = await ipcEngine(t),
     owner = fixtureOwner();
   const transport = await f.prepare();
-  const run = await declarations(
-    "./e2e.mjs",
-    [
-      "scenarioSql",
-      "sqlCommand",
-      "knownDatabase",
-      "standDatabase",
-      "template",
-      "cloneName",
-      "observerRole",
-    ],
-    {
-      id: owner.handle.runId,
-      origin,
-      engine: f.engine,
-      dbContainer: owner.handle.db,
-      ControlConflict,
-      sqlEngine: transport,
-    },
-    "scenarioSql",
-  );
+  const { db } = owner.handle;
+  const connection = {
+    id: owner.handle.runId,
+    origin,
+    engine: f.engine,
+    currentDbContainer: () => db,
+    sqlEngine: transport,
+  };
   const query = (
     sql = statement,
     budget = stage(55000),
     handle = { ...owner.handle },
-  ) => run(owner, { handle, statement: sql }, budget);
+  ) => scenarioSql(owner, { handle, statement: sql }, budget, connection);
   return Object.assign(f, { query, owner, transport });
 }
 
 test("LOAD.4 local endpoint allowlist on both hosts", async () => {
   for (const platform of ["linux", "win32"]) {
-    const parse = await declarations(
-      "./e2e-sql-engine.mjs",
-      ["socketFor"],
-      { process: { platform } },
-      "socketFor",
-    );
+    const parse = (endpoint) => socketFor(endpoint, platform);
     const unix = "unix:///run/user/1000/docker.sock";
     const pipe = "npipe:////./pipe/";
     if (platform === "linux")
@@ -338,12 +321,6 @@ test("LOAD.4 identity, bindings and SQL validation fail before any POST", async 
 });
 
 test("LOAD.4 deterministic frame boundaries including partial upgrade head and cumulative stream caps", async () => {
-  const decoder = await declarations(
-    "./e2e-sql-engine.mjs",
-    ["multiplexed", "limit"],
-    {},
-    "multiplexed",
-  );
   const bytes = Buffer.concat([
     frame(1, "Пр"),
     frame(2, "private-stderr"),
@@ -351,18 +328,18 @@ test("LOAD.4 deterministic frame boundaries including partial upgrade head and c
     frame(1, "ивет"),
   ]);
   for (let i = 0; i <= bytes.length; i++) {
-    const frames = decoder();
+    const frames = multiplexed();
     frames.push(bytes.subarray(0, i));
     frames.push(bytes.subarray(i));
     assert.equal(frames.finish().toString(), "Привет");
   }
   for (const stream of [1, 2]) {
-    const full = decoder();
+    const full = multiplexed();
     full.push(frame(stream, Buffer.alloc(limit)));
     assert.equal(full.finish().length, stream === 1 ? limit : 0);
     assert.throws(() => full.push(frame(stream, "", 1)), /frame/);
   }
-  const both = decoder();
+  const both = multiplexed();
   both.push(frame(2, Buffer.alloc(limit)));
   both.push(frame(1, Buffer.alloc(limit)));
   assert.equal(both.finish().length, limit);
@@ -583,45 +560,54 @@ test("LOAD.4 infrastructure boundedSql keeps pinned CLI and the same guarded com
   const f = await setup(t);
   const { database, marker, handle } = f.owner;
   const calls = [];
-  const { boundedSql, sqlCommand } = await declarations(
-    "./e2e.mjs",
-    [
-      "boundedSql",
-      "sqlCommand",
-      "knownDatabase",
-      "standDatabase",
-      "template",
-      "cloneName",
-      "adminRole",
-    ],
-    {
-      id: handle.runId,
-      dbContainer: handle.db,
-      docker: "docker",
-      engine: f.engine,
-      options: {},
-      assertEngine: async (...args) => calls.push(["identity", args.at(-1)]),
-      engineCommand: async (_budget, args) => calls.push(args),
-    },
-    "({boundedSql,sqlCommand})",
-  );
   t.mock.method(performance, "now", () => 100);
   const budget = {
     deadline: 10100,
     signal: new AbortController().signal,
     infrastructure: true,
   };
-  await boundedSql(budget, database, statement, marker);
-  const { argv, pgOptions } = sqlCommand(
+  await boundedSql(
+    {
+      id: handle.runId,
+      currentDbContainer: () => handle.db,
+      verifyEngine: async (_budget, reserve) =>
+        calls.push(["identity", reserve]),
+      engineCommand: async (_budget, args) => calls.push(args),
+    },
     budget,
     database,
     statement,
     marker,
-    "holotes_bootstrap",
   );
-  assert.deepEqual(calls, [
-    ["identity", 1000],
-    ["exec", "-e", pgOptions, handle.db, ...argv],
+  assert.deepEqual(calls[0], ["identity", 1000]);
+  assert.equal(calls.length, 2);
+  const [operation, option, pgOptions, target, ...argv] = calls[1];
+  assert.deepEqual(
+    [operation, option, pgOptions, target],
+    ["exec", "-e", "PGOPTIONS=-c statement_timeout=9500", handle.db],
+  );
+  assert.deepEqual(argv.slice(0, -3), [
+    "psql",
+    "-XqAt",
+    "-h",
+    "/var/run/postgresql",
+    "-v",
+    "ON_ERROR_STOP=1",
+    "-U",
+    "holotes_bootstrap",
+    "-d",
+    database,
+    "-c",
   ]);
+  assert.match(argv.at(-3), /current_database\(\).*session_user/);
+  for (const guard of [
+    "current_database() <> '" + database + "'",
+    "session_user <> 'holotes_bootstrap'",
+    "current_user <> 'holotes_bootstrap'",
+    "IS DISTINCT FROM '" + marker + "'",
+  ]) {
+    assert.ok(argv.at(-3).includes(guard), guard);
+  }
+  assert.deepEqual(argv.slice(-2), ["-c", statement]);
   assert.deepEqual(phases(f), ["version"]);
 });

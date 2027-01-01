@@ -1488,7 +1488,7 @@ async fn clear_process_recovery(
                 "HOLOTES_DB_PORT",
                 std::env::var("HOLOTES_TEST_DB_PORT").unwrap(),
             )
-            .env("HOLOTES_DB_NAME", "holotes_foundation_test")
+            .env("HOLOTES_DB_NAME", crate::BANKING_TEST_DB)
             .env("HOLOTES_DB_TLS", "disable")
             .env("HOLOTES_PUBLIC_BIND", format!("127.0.0.1:{port}"))
             .env("HOLOTES_WEB_ORIGIN", ORIGIN)
@@ -2416,7 +2416,7 @@ async fn restart_worker_before_commit(
                 "HOLOTES_DB_PORT",
                 std::env::var("HOLOTES_TEST_DB_PORT").unwrap(),
             )
-            .env("HOLOTES_DB_NAME", "holotes_foundation_test")
+            .env("HOLOTES_DB_NAME", crate::BANKING_TEST_DB)
             .env("HOLOTES_DB_TLS", "disable")
             .env("HOLOTES_PUBLIC_BIND", format!("127.0.0.1:{port}"))
             .env("HOLOTES_WEB_ORIGIN", ORIGIN)

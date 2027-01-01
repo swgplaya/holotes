@@ -3,19 +3,32 @@
 // Unit/contract only: these assertions do not establish Docker or PostgreSQL state.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import ts from "typescript";
-import { artifactLedger } from "./e2e-postgres.mjs";
+import { artifactLedger, boundedSql } from "./e2e-postgres.mjs";
 import { checks, runCheck } from "./e2e-infrastructure.mjs";
-import { ScenarioControl, ControlConflict } from "./e2e-control.mjs";
+import {
+  ScenarioControl,
+  ControlConflict,
+  OpenRejected,
+  concludeRun,
+  createScenarioLifecycle,
+  drainScenarioSql,
+  exerciseWorkload,
+  readBarrierSignal,
+  scenarioSql,
+  stopBudgetMs,
+} from "./e2e-control.mjs";
 import {
   Ownership,
   inspectProject,
   removalConfirmed,
   projectResources,
+  removeProject,
 } from "./e2e-ownership.mjs";
-import { execute, stage, processError } from "./e2e-process.mjs";
+import { execute, stage } from "./e2e-process.mjs";
 import {
   aclResult,
+  assertEngine,
+  waitReady,
   serverNetworkReadiness,
   windowsAclCommand,
 } from "./e2e-platform.mjs";
@@ -25,13 +38,20 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import {
   expectCommittedJob,
   ruleJobBarrier,
   uuidPattern,
 } from "../e2e/rule-worker.ts";
-import { observationWindow } from "../e2e/scenario.ts";
+import {
+  executeScenarioSql,
+  observationWindow,
+  scenarioDatabase,
+  scenarioFixtures,
+} from "../e2e/scenario.ts";
+import { fixtureOwner, ipcEngine } from "./e2e-sql-ipc.fixture.mjs";
+import "./e2e-sql-engine.contract.mjs";
+import { createServer } from "node:http";
 
 test("ARCH 14: IPv6 readiness is scoped to the two reciprocally bound bridge peers", async () => {
   const database = "d".repeat(64),
@@ -166,33 +186,50 @@ test("D2-R07/R16 one deadline, cancellation reserve and marker identity", async 
   now += 3000;
   assert.equal(barrier.remaining("http"), 5500);
   const sent = [];
-  const handle = { runId, generation, epoch: 1 };
-  const sql = await declarations(
-    "../e2e/scenario.ts",
-    ["control", "executeScenarioSql"],
-    {
-      activeHandle: handle,
-      process: {
-        env: {
-          HOLOTES_E2E_CONTROL: "http://localhost",
-          HOLOTES_E2E_CONTROL_TOKEN: "synthetic",
+  const { handle } = fixtureOwner();
+  const containers = { server: handle.server, db: handle.db, web: handle.web };
+  configureScenarioFixture(t, handle);
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    const operation = new URL(url).pathname.slice(1);
+    if (operation === "sql") sent.push(headers["x-holotes-control-budget-ms"]);
+    return {
+      ok: true,
+      json: async () => ({ epoch: 0, handle, containers, sql: "idle|t|t" }),
+    };
+  });
+  const fixtures = scenarioFixtures(() => handle.generation);
+  const info = fixtureInfo("banking-statement");
+  const browser = { contexts: () => [] };
+  await fixtures.scenarioOwner[0](
+    { browser },
+    (scenarioOwner) =>
+      fixtures.scenario[0](
+        { browser, scenarioOwner },
+        async () => {
+          const bound = scenarioDatabase();
+          assert.equal(
+            await executeScenarioSql(bound, "SELECT 1", barrier.workDeadline),
+            "idle|t|t",
+          );
+          assert.deepEqual(sent, ["3500"]);
+          await assert.rejects(
+            executeScenarioSql({ ...bound }, "SELECT 1"),
+            /Stale scenario/,
+          );
+          now += 5499;
+          assert.equal(barrier.remaining("commit"), 1);
+          now++;
+          assert.throws(() => barrier.remaining("release"), /budget exhausted/);
+          await assert.rejects(
+            executeScenarioSql(bound, "SELECT 1", now),
+            /deadline elapsed/,
+          );
+          assert.equal(sent.length, 1);
         },
-      },
-      fetch: async (_url, { headers }) => {
-        sent.push(headers["x-holotes-control-budget-ms"]);
-        return { ok: true, json: async () => ({ sql: "idle|t|t" }) };
-      },
-    },
-    "executeScenarioSql",
+        info,
+      ),
+    info,
   );
-  assert.equal(await sql(handle, "SELECT 1", barrier.workDeadline), "idle|t|t");
-  assert.deepEqual(sent, ["3500"]);
-  now += 5499;
-  assert.equal(barrier.remaining("commit"), 1);
-  now++;
-  assert.throws(() => barrier.remaining("release"), /budget exhausted/);
-  await assert.rejects(sql(handle, "SELECT 1", now), /deadline elapsed/);
-  assert.equal(sent.length, 1);
   await assert.rejects(barrier.release(), /budget exhausted/);
   await assert.rejects(readFile(join(barrier.directory, "release")), {
     code: "ENOENT",
@@ -484,21 +521,11 @@ test("HOL-125 binds stop evidence to the log of the pinned server", async () => 
     },
   });
   let output = { outcome: "passed", stdout: event, stderr: "" };
-  const readSignal = await declarations(
-    "./e2e.mjs",
-    ["readBarrierSignal"],
-    {
-      execute: async (_, args) => {
-        assert.deepEqual(args, ["logs", container]);
-        return output;
-      },
-      docker: "synthetic",
-      dockerArgs: (args) => args,
-      options: {},
-      uuidPattern,
-    },
-    "readBarrierSignal",
-  );
+  const readSignal = (owner, budget) =>
+    readBarrierSignal(owner, budget, async (id) => {
+      assert.equal(id, container);
+      return output;
+    });
   assert.equal(await readSignal(owner, {}), signalId);
   for (const stdout of [
     "",
@@ -646,56 +673,6 @@ test("C2-R05-02: ledger rejects unconfirmed artifacts and malformed entries", ()
     [image, source, ledger("1|bad")],
   ];
   for (const args of invalid) assert.throws(() => artifactLedger(...args));
-});
-
-test("R3.SQL.2: startControl wires all ScenarioControl actions", async () => {
-  // Importing the runner would start the Docker workflow.
-  const file = ts.createSourceFile(
-    "e2e.mjs",
-    await readFile(new URL("./e2e.mjs", import.meta.url), "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-    ts.ScriptKind.JS,
-  );
-  const start = file.statements.find(
-    (node) => node.name?.text === "startControl",
-  );
-  const assignment = start.body.statements[0].expression;
-  assert.equal(assignment.left.getText(), "lifecycle");
-  assert.equal(assignment.operatorToken.kind, ts.SyntaxKind.EqualsToken);
-  const controller = assignment.right;
-  assert.ok(ts.isNewExpression(controller));
-  assert.equal(controller.expression.getText(), "ScenarioControl");
-  const actions = controller.arguments?.[1];
-  assert.ok(actions && ts.isObjectLiteralExpression(actions));
-
-  const actionsByName = {
-    open: "openScenario",
-    close: "closeScenario",
-    query: "scenarioSql",
-    stop: "requireGracefulStop",
-    restart: "startScenarioBackend",
-    audit: "scenarioSql",
-  };
-  assert.deepEqual(
-    actions.properties.map((property) => property.name.getText()).sort(),
-    Object.keys(actionsByName).sort(),
-  );
-  for (const property of actions.properties) {
-    const name = property.name.getText();
-    if (["open", "close", "query"].includes(name)) {
-      assert.ok(ts.isPropertyAssignment(property), name);
-      assert.equal(property.initializer.getText(), actionsByName[name], name);
-    } else {
-      assert.ok(ts.isMethodDeclaration(property), name);
-      const calls = [];
-      property.body.forEachChild(function visit(node) {
-        if (ts.isCallExpression(node)) calls.push(node.expression.getText());
-        node.forEachChild(visit);
-      });
-      assert.ok(calls.includes(actionsByName[name]), name);
-    }
-  }
 });
 
 const runId = "test-run";
@@ -965,15 +942,32 @@ test("C2-R05-04 ledger parser preserves independently hashed migration bytes", a
   assert.equal(parsed.version, String(independent.at(-1).version));
 });
 
-// R3.LC.3. Load only named declarations from the local sources. The runner's
-// module body starts a stand and must never execute in a contract test.
-import { declarations } from "./e2e-test-declarations.mjs";
-import { fixtureOwner, ipcEngine } from "./e2e-sql-ipc.fixture.mjs";
-import "./e2e-sql-engine.contract.mjs";
-import { createServer } from "node:http";
-import { OpenRejected } from "./e2e-control.mjs";
+function configureScenarioFixture(t, { runId, engineId }) {
+  for (const [name, value] of Object.entries({
+    HOLOTES_E2E_CONTROL: "http://localhost",
+    HOLOTES_E2E_CONTROL_TOKEN: "synthetic",
+    HOLOTES_E2E_PROJECT: runId,
+    HOLOTES_E2E_ENGINE_ID: engineId,
+  })) {
+    const previous = process.env[name];
+    process.env[name] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+}
 
-test("R3.LC.3: slow open leaves an independent owner budget shared by all teardown steps", async () => {
+function fixtureInfo(id) {
+  return {
+    config: { workers: 1 },
+    tags: ["@case-" + id],
+    status: "passed",
+    expectedStatus: "passed",
+  };
+}
+
+test("R3.LC.3: slow open leaves an independent owner budget shared by all teardown steps", async (t) => {
   let now = 0;
   const sent = [];
   const containers = {
@@ -981,51 +975,36 @@ test("R3.LC.3: slow open leaves an independent owner budget shared by all teardo
     db: "b".repeat(64),
     web: "c".repeat(64),
   };
-  const fixtures = await declarations(
-    "../e2e/scenario.ts",
-    ["activeHandle", "OpenRejected", "control", "fixturePhase", "test"],
-    {
-      base: { extend: (definitions) => definitions },
-      randomUUID: () => {
-        now += 10;
-        return generation;
-      },
-      performance: { now: () => now },
-      process: {
-        env: {
-          HOLOTES_E2E_CONTROL: "http://localhost",
-          HOLOTES_E2E_CONTROL_TOKEN: "synthetic",
-          HOLOTES_E2E_PROJECT: runId,
-          HOLOTES_E2E_ENGINE_ID: "engine",
+  t.mock.method(performance, "now", () => now);
+  configureScenarioFixture(t, { runId, engineId: "engine" });
+  t.mock.method(globalThis, "fetch", async (url, { headers }) => {
+    const operation = new URL(url).pathname.slice(1);
+    sent.push([operation, Number(headers["x-holotes-control-budget-ms"])]);
+    if (operation === "begin") now += 1000;
+    if (operation === "open") now += 52000;
+    if (operation === "audit") now += 300;
+    return {
+      ok: true,
+      json: async () => ({
+        epoch: 0,
+        containers,
+        handle: {
+          ...containers,
+          runId,
+          generation,
+          epoch: 1,
+          database: "holotes_e2e_123456789abc",
+          engineId: "engine",
+          role: "holotes_e2e_observer",
+          image: "sha256:" + "d".repeat(64),
         },
-      },
-      fetch: async (url, { headers }) => {
-        const operation = new URL(url).pathname.slice(1);
-        sent.push([operation, Number(headers["x-holotes-control-budget-ms"])]);
-        if (operation === "begin") now += 1000;
-        if (operation === "open") now += 52000;
-        if (operation === "audit") now += 300;
-        return {
-          ok: true,
-          json: async () => ({
-            epoch: 0,
-            containers,
-            handle: {
-              ...containers,
-              runId,
-              generation,
-              epoch: 1,
-              database: "holotes_e2e_123456789abc",
-              engineId: "engine",
-              role: "holotes_e2e_observer",
-              image: "sha256:" + "d".repeat(64),
-            },
-          }),
-        };
-      },
-    },
-    "test",
-  );
+      }),
+    };
+  });
+  const fixtures = scenarioFixtures(() => {
+    now += 10;
+    return generation;
+  });
   const [owner, ownerOptions] = fixtures.scenarioOwner;
   const [scenario, scenarioOptions] = fixtures.scenario;
   assert.equal(ownerOptions.timeout, 60000);
@@ -1039,12 +1018,7 @@ test("R3.LC.3: slow open leaves an independent owner budget shared by all teardo
       },
     ],
   };
-  const info = {
-    config: { workers: 1 },
-    tags: ["@case-identity-admin"],
-    status: "passed",
-    expectedStatus: "passed",
-  };
+  const info = fixtureInfo("identity-admin");
   await owner(
     { browser },
     async (scenarioOwner) => {
@@ -1098,162 +1072,132 @@ async function lifecycleStand(
   const barriers = [];
   let stopped;
   const main = stage(55000);
-  const start = await declarations(
-    "./e2e.mjs",
-    [
-      "controlBudgetMs",
-      "firstScenarioLogError",
-      "failed",
-      "failure",
-      "stopBudgetMs",
-      "beginPhase",
-      "measured",
-      "startControl",
-      "readSqlRequest",
-      "closeScenario",
-      "cleanupScenario",
-      "requireGracefulStop",
-      "stopScenarioServer",
-      "drainScenarioSql",
-      "scenarioSql",
-      "sqlCommand",
-      "knownDatabase",
-      "cloneName",
-      "standDatabase",
-      "template",
-      "observerRole",
-    ],
-    {
-      id: runId,
+  const describeError = (error) => ({ message: error.message });
+  const controlErrors = [];
+  let activeScenario;
+  const connection = {
+    id: runId,
+    engine: { id: "engine" },
+    currentDbContainer: () => db,
+    origin: "https://example.test",
+    sqlEngine: transport ?? {
+      async execute(owner, budget, _origin, command) {
+        const { argv } = command();
+        events.push([owner.database, argv.at(-1), owner.marker]);
+        return sql ? sql(budget, argv.at(-1)) : owner.database;
+      },
+    },
+  };
+  const ownership = {
+    set(database, state, details) {
+      if (details.type === "database") ownershipStates.push([database, state]);
+    },
+    flush() {},
+    reconciled() {},
+    unresolved: () => [],
+    snapshot: () => [],
+    mutate: async (_name, _database, action) => action(),
+  };
+  const controller = createScenarioLifecycle({
+    id: runId,
+    main,
+    env,
+    phaseFailure,
+    diagnostic,
+    controlErrors,
+    describeError,
+    currentScenario: () => activeScenario,
+    ownership,
+    scenarioSql: (owner, query, budget) =>
+      scenarioSql(owner, query, budget, connection),
+    drainScenarioSql: (owner, budget) =>
+      drainScenarioSql(owner, budget, {
+        sqlEngine: connection.sqlEngine,
+        ownership,
+      }),
+    verifyEngine: async (_budget, followUpMs) =>
+      engineReserves.push(followUpMs),
+    createControlServer: (options, handler) =>
+      createServer(options, (req, res) => {
+        handler(req, res).then(httpDone.resolve, httpDone.reject);
+      }),
+    fixture: () => "synthetic",
+    redact: String,
+    checkServerLogs,
+    removeBarrier: async (owner) => {
+      if (owner?.epoch) barriers.push(owner.epoch);
+    },
+    openScenario: async (owner) => {
+      activeScenario = owner;
+      stopped = false;
+      owners.push(owner);
+      owner.database = "holotes_e2e_" + String(owner.epoch).padStart(12, "0");
+      owner.marker = runId + "/" + owner.generation + "/" + owner.epoch;
+      owner.cloneStart = "acknowledged";
+      owner.ready = true;
+      owner.sql = new Set();
+      owner.execs = new Map();
+      owner.handle = {
+        runId,
+        engineId: "engine",
+        image: "sha256:" + "d".repeat(64),
+        web: "c".repeat(64),
+        database: owner.database,
+        generation: owner.generation,
+        epoch: owner.epoch,
+        server,
+        db,
+        role: "holotes_e2e_observer",
+      };
+      return { handle: owner.handle };
+    },
+    databaseOptions: (database) => database,
+    startScenarioBackend: async (_owner, _budget, args, database) => {
+      events.push([...args, database]);
+      stopped = false;
+    },
+    waitReady: async () => server,
+    readBarrierSignal: async () => generation,
+    boundedCompose: async () => {
+      events.push("stop");
+      stopped = true;
+    },
+    engineCommand: async (budget, [command]) => {
+      events.push(command);
+      if (command === "ps") return stopped ? (listed ?? server) : server;
+      assert.equal(command, "inspect");
+      return stopped && inspect
+        ? inspect(server, budget)
+        : server + (stopped ? " exited 0 0" : " running 0 42");
+    },
+    assertNoClients: async (_budget, db) => events.push("clients " + db),
+    boundedSql: async (budget, db, statement, marker, role) => {
+      events.push([db, statement, marker]);
+      assert.equal(role, undefined);
+      return db;
+    },
+  });
+  await controller.startControl(listen);
+  const { lifecycle, control } = controller;
+  const finalize = async (removeProject, owner = activeScenario) => {
+    activeScenario = owner;
+    const cleanupErrors = [];
+    await controller.cleanupStand(stage(110000), cleanupErrors, {
+      standAttempted: true,
+      removeProject,
+      reportCleanupError: (error) => cleanupErrors.push(error),
+    });
+    const failure = concludeRun({
       main,
-      env,
-      phaseFailure,
+      cleanupErrors,
       diagnostic,
-      stage,
-      randomUUID,
-      ScenarioControl,
-      ControlConflict,
-      OpenRejected,
-      createControlServer: (options, handler) =>
-        createServer(options, (req, res) => {
-          handler(req, res).then(httpDone.resolve, httpDone.reject);
-        }),
-      fixture: () => "synthetic",
-      redact: String,
-      describeError: (error) => ({ message: error.message }),
-      docker: null,
-      engine: { id: "engine" },
-      origin: "https://example.test",
-      sqlEngine: transport ?? {
-        async execute(owner, budget, _origin, command) {
-          const { argv } = command();
-          events.push([owner.database, argv.at(-1), owner.marker]);
-          return sql ? sql(budget) : owner.database;
-        },
-      },
-      options: {},
-      dbContainer: db,
-      assertEngine: async (_docker, _engine, _options, _budget, followUpMs) => {
-        engineReserves.push(followUpMs);
-      },
-      checkServerLogs,
-      delay,
-      join,
-      removeBarrier: async (owner) => {
-        if (owner) barriers.push(owner.epoch);
-      },
-      ownership: {
-        set(database, state, details) {
-          if (details.type === "database")
-            ownershipStates.push([database, state]);
-        },
-        flush() {},
-        reconciled() {},
-        unresolved: () => [],
-        snapshot: () => [],
-        mutate: async (_name, _database, action) => action(),
-      },
-      openScenario: async (owner) => {
-        stopped = false;
-        owners.push(owner);
-        owner.database = "holotes_e2e_" + String(owner.epoch).padStart(12, "0");
-        owner.marker = runId + "/" + owner.generation + "/" + owner.epoch;
-        owner.cloneStart = "acknowledged";
-        owner.ready = true;
-        owner.sql = new Set();
-        owner.execs = new Map();
-        owner.handle = {
-          runId,
-          engineId: "engine",
-          image: "sha256:" + "d".repeat(64),
-          web: "c".repeat(64),
-          database: owner.database,
-          generation: owner.generation,
-          epoch: owner.epoch,
-          server,
-          db,
-          role: "holotes_e2e_observer",
-        };
-        return { handle: owner.handle };
-      },
-      backendIdentity: async () => ({ container: server }),
-      boundedCompose: async () => {
-        events.push("stop");
-        stopped = true;
-      },
-      engineCommand: async (budget, [command]) => {
-        events.push(command);
-        if (command === "ps") return stopped ? (listed ?? server) : server;
-        assert.equal(command, "inspect");
-        return stopped && inspect
-          ? inspect(server, budget)
-          : server + (stopped ? " exited 0 0" : " running 0 42");
-      },
-      assertNoClients: async (_budget, db) => events.push("clients " + db),
-      boundedSql: async (budget, db, statement, marker, role) => {
-        events.push([db, statement, marker]);
-        assert.equal(role, undefined);
-        return db;
-      },
-    },
-    (file) => {
-      // Keep the runner's finally and process exit in the same scope as cleanupScenario.
-      const finalizers = file.statements.filter(
-        (node) =>
-          ts.isTryStatement(node) &&
-          node.finallyBlock?.getText().includes("diagnostic.cleanup") &&
-          node.finallyBlock.getText().includes("reportName") &&
-          node.finallyBlock.getText().includes("savePublicDiagnostic"),
-      );
-      assert.equal(finalizers.length, 1);
-      const finalizer = finalizers[0];
-      const finalizerIndex = file.statements.indexOf(finalizer);
-      const finalBlock = finalizer.finallyBlock;
-      const exit = file.statements[finalizerIndex + 1];
-      assert.ok(finalBlock);
-      assert.ok(ts.isIfStatement(exit));
-      assert.match(exit.expression.getText(), /failure\s*!==\s*undefined/);
-      assert.match(exit.thenStatement.getText(), /process\.exitCode/);
-      return `async () => {
-        await startControl(${listen});
-        const finalize = async (process, writeFile, removeProject, scenario) => {
-          const console = { log() {}, error() {} };
-          const standAttempted = true, secondaryErrors = [], temporaryImages = new Map();
-          const outputDirectory = "synthetic";
-          let finalCleanupErrors = [];
-          const savePublicDiagnostic = async () => {};
-          const extended = false, x1 = false, reportName = "acceptance.json";
-          const checkpoint = () => {};
-          let selection, pendingRuleJobProbe, ruleJobProbeCleanupError;
-          ${finalBlock.getText()}
-          ${exit.getText()}
-        };
-        return { lifecycle, control, controlErrors, finalize };
-      }`;
-    },
-    "let lifecycle, control, scenario, sequence = 0; const controlErrors = [];",
-  );
-  const { lifecycle, control, controlErrors, finalize } = await start();
+      controlErrors,
+      ownership,
+      describeError,
+      firstScenarioLogError: controller.firstScenarioLogError,
+    });
+    return { failure, report: diagnostic };
+  };
   t.after(async () => {
     if (control?.listening) {
       control.closeAllConnections();
@@ -1391,11 +1335,14 @@ test("INFRA.10 no SQL spawn after Engine rejection or exhausted identity budget"
   let actual = "foreign";
   let captures = 0;
   let spawns = 0;
-  const assertEngine = await declarations(
-    "./e2e-platform.mjs",
-    ["assertEngine"],
-    {
-      capture: async (_docker, args, _options, _phase, parent, cap) => {
+  const verifyEngine = (budget, reserve) =>
+    assertEngine(
+      "synthetic",
+      { endpoint: "pinned", id: "owned" },
+      {},
+      budget,
+      reserve,
+      async (_docker, args, _options, _phase, parent, cap) => {
         captures++;
         assert.deepEqual(args, [
           "--host",
@@ -1409,44 +1356,35 @@ test("INFRA.10 no SQL spawn after Engine rejection or exhausted identity budget"
         if (actual === "owned") advance(900);
         return actual;
       },
-    },
-    "assertEngine",
-  );
-  const run = await declarations(
-    "./e2e.mjs",
-    [
-      "boundedSql",
-      "sqlCommand",
-      "engineCommand",
-      "boundedCommand",
-      "dockerArgs",
-    ],
-    {
-      knownDatabase() {},
-      docker: "synthetic",
-      engine: { endpoint: "pinned", id: "owned" },
-      options: {},
-      endpoint: null,
-      dbContainer: "a".repeat(64),
-      assertEngine,
-      execute: await declarations(
-        "./e2e-process.mjs",
-        ["execute", "remaining"],
-        {
-          windows: false,
-          cache: undefined,
-          spawn: () => {
-            spawns++;
-            throw new Error("unexpected spawn");
-          },
-        },
-        "execute",
-      ),
-    },
-    "boundedSql",
-  );
+    );
   const sql = (budget = stage(900)) =>
-    run(budget, "clone", "SELECT 1", "marker", "observer");
+    boundedSql(
+      {
+        id: runId,
+        currentDbContainer: () => "a".repeat(64),
+        verifyEngine,
+        async engineCommand(budget, args, phase) {
+          const result = await execute(
+            "synthetic",
+            args,
+            {},
+            budget,
+            phase,
+            () => {
+              spawns++;
+              throw new Error("unexpected spawn");
+            },
+          );
+          if (result.outcome !== "passed") throw new Error(result.firstFailure);
+          return result.stdout.trim();
+        },
+      },
+      budget,
+      "holotes_e2e_000000000001",
+      "SELECT 1",
+      "marker",
+      "observer",
+    );
   // Only SQL exec and reap fit. Even the identity command must not start.
   const exhausted = { ...stage(2500), infrastructure: true };
   advance(500);
@@ -1530,13 +1468,8 @@ test(
     t.after(() => rm(directory, { recursive: true, force: true }));
     const scratch = await mkdtemp(join(directory, "permissions-"));
     const command = windowsAclCommand(process.env, scratch);
-    // Keep the controller's module cache private to this test.
-    const controller = await declarations(
-      "./e2e-process.mjs",
-      ["cache", "digestPattern", "prepareLauncher", "launcherEnvironment"],
-      { execute, processError, join, basename },
-      "({prepareLauncher,launcherEnvironment})",
-    );
+    const controller =
+      await import("./e2e-process.mjs?windows-launcher-contract");
     const proof = await controller.prepareLauncher(
       scratch,
       Buffer.from(command.args.at(-1), "base64").toString("utf16le"),
@@ -1635,20 +1568,16 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
     const owner = { epoch: 1, server: "server" };
     const budget = stage(55000);
     budget.trace = { correlation: generation };
-    const wait = await declarations(
-      "./e2e.mjs",
-      ["waitReady"],
-      {
+    const run = () =>
+      waitReady("clone", image, budget, owner, {
         diagnostic,
-        process: { platform: "win32" },
-        stage,
-        webContainer: "web",
-        dbContainer: "db",
-        engine: { id: "engine" },
-        origin: "https://localhost",
-        docker: "synthetic",
-        options: {},
-        dockerArgs: (a) => a,
+        linux: false,
+        currentBinding: () => ({
+          web: "web",
+          db: "db",
+          engine: "engine",
+          origin: "https://localhost",
+        }),
         resolveWebPort: async () => {
           calls.push("route");
         },
@@ -1663,14 +1592,14 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
           calls.push("ca");
           return "ca";
         },
-        trustedHealth: async () => {
+        health: async () => {
           calls.push("https");
           const response = responses[attempt++];
           if (response instanceof Error) throw response;
           return response;
         },
-        execute: async (_docker, args) => {
-          calls.push("logs:" + args.at(-1));
+        readLog: async (container) => {
+          calls.push("logs:" + container);
           const response = responses[attempt - 1];
           return {
             outcome: "passed",
@@ -1683,7 +1612,7 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
             }),
           };
         },
-        delay: async (ms) => {
+        pause: async (ms) => {
           calls.push(ms);
           advance(ms);
         },
@@ -1691,10 +1620,7 @@ test("INFRA.5 readiness retries only a correlated transient failure and rechecks
           calls.push("sql");
           return connection;
         },
-      },
-      "waitReady",
-    );
-    const run = () => wait("clone", image, budget, owner);
+      });
     return { calls, diagnostic, run };
   }
   const success = await probe([temporary, ready]);
@@ -1759,66 +1685,55 @@ async function cleanupProbe(advance, mode) {
     events = [];
   const primary = new Error("down timed out");
   const parent = stage(65000, stage(mode === "short" ? 52500 : 110000));
-  const remove = await declarations(
-    "./e2e.mjs",
-    ["stopBudgetMs", "inspectProject", "removeProject"],
-    {
-      stage,
-      ownership,
-      id,
-      projectLabel,
-      projectResources,
-      inventoryProject: inspectProject,
-      removalConfirmed,
-      docker: "synthetic",
-      engine: { endpoint: "pinned", id: "owned" },
-      options: {},
-      assertEngine: await declarations(
-        "./e2e-platform.mjs",
-        ["assertEngine"],
-        {
-          capture: async (_docker, _args, _options, _phase, budget, cap) => {
-            events.push(["engine", budget.deadline, cap]);
-            if (budget === parent && mode === "engine") return "foreign";
-            advance(4000);
-            return "owned";
-          },
-        },
-        "assertEngine",
-      ),
-      boundedCompose: async (budget, args) => {
-        events.push(["down", budget.deadline, ...args]);
-        advance(35000);
-        if (mode === "initial") return;
-        throw primary;
-      },
-      engineCommand: async (budget, args, label) => {
-        events.push([label, budget.deadline, args.at(-1)]);
-        if (label.startsWith("remove")) {
-          advance(3500);
-          return "";
-        }
-        const final = budget.deadline > parent.deadline - 8000;
-        if (label === "list project volumes") {
+  const dependencies = {
+    ownership,
+    id,
+    stopBudgetMs,
+    verifyEngine: (budget, reserve) =>
+      assertEngine(
+        "synthetic",
+        { endpoint: "pinned", id: "owned" },
+        {},
+        budget,
+        reserve,
+        async (_docker, _args, _options, _phase, budget, cap) => {
+          events.push(["engine", budget.deadline, cap]);
+          if (budget === parent && mode === "engine") return "foreign";
           advance(4000);
-          if (final && mode === "late") advance(10000);
-          if (final && mode === "missing")
-            throw new Error("volume inventory missing");
-          if (final && mode === "residual") return "remaining";
-          if (
-            !final &&
-            mode === "initial" &&
-            !events.some((e) => e[0] === "down")
-          )
-            throw new Error("initial volume inventory missing");
-          if (!final && mode !== "initial") return "owned";
-        }
-        return "";
-      },
-      delay: async (ms) => advance(ms),
+          return "owned";
+        },
+      ),
+    boundedCompose: async (budget, args) => {
+      events.push(["down", budget.deadline, ...args]);
+      advance(35000);
+      if (mode === "initial") return;
+      throw primary;
     },
-    "removeProject",
-  );
+    engineCommand: async (budget, args, label) => {
+      events.push([label, budget.deadline, args.at(-1)]);
+      if (label.startsWith("remove")) {
+        advance(3500);
+        return "";
+      }
+      const final = budget.deadline > parent.deadline - 8000;
+      if (label === "list project volumes") {
+        advance(4000);
+        if (final && mode === "late") advance(10000);
+        if (final && mode === "missing")
+          throw new Error("volume inventory missing");
+        if (final && mode === "residual") return "remaining";
+        if (
+          !final &&
+          mode === "initial" &&
+          !events.some((e) => e[0] === "down")
+        )
+          throw new Error("initial volume inventory missing");
+        if (!final && mode !== "initial") return "owned";
+      }
+      return "";
+    },
+    pause: async (ms) => advance(ms),
+  };
   if (mode === "unknown")
     await assert.rejects(
       ownership.mutate("create", id, async () => {
@@ -1826,7 +1741,7 @@ async function cleanupProbe(advance, mode) {
       }),
     );
   return {
-    run: () => remove(parent, errors),
+    run: () => removeProject(parent, errors, dependencies),
     events,
     errors,
     primary,
@@ -1918,18 +1833,54 @@ test("direct lifecycle freezes and drains without a listener or bearer", async (
     abort.signal.addEventListener("abort", resolve),
   );
   const freeze = t.mock.method(lifecycle, "freeze");
-  await finalize(
-    {},
-    async () => {},
-    async () => assert.ok(abort.signal.aborted),
-    { sql: [{ abort, result }] },
-  );
+  await finalize(async () => assert.ok(abort.signal.aborted), {
+    sql: [{ abort, result }],
+  });
   assert.ok(abort.signal.aborted);
   assert.equal(freeze.mock.callCount(), 1);
   assert.throws(() => send("begin"), ControlConflict);
 });
 
 const stopEvents = ["ps", "inspect", "stop", "ps", "inspect"];
+
+test("R3.SQL.2: controller dispatches SQL, audit, restart and observed stop for their owner", async (t) => {
+  const { send, events, owners, lifecycle } = await lifecycleStand(t, {
+    listen: false,
+    sql: (_budget, statement) => (statement === "SELECT 42" ? "42" : "1"),
+  });
+  const { handle } = await send("open");
+  await assert.rejects(
+    send("restart", { generation: otherGeneration }),
+    ControlConflict,
+  );
+  const { result } = await send("sql", {
+    epoch: "1",
+    query: { handle, statement: "SELECT 42" },
+  });
+  assert.equal(await result, "42");
+  await send("audit");
+  assert.match(
+    events[1][1],
+    /user_created.*e2e-viewer|e2e-viewer.*user_created/,
+  );
+  await send("restart");
+  assert.deepEqual(events[2], ["restart", "server", handle.database]);
+  assert.equal(owners[0].ready, true);
+  await send("close");
+  await lifecycle.finishPhase(stage(5000));
+  await send("open-rules-concurrent", {
+    generation: otherGeneration,
+    epoch: "1",
+  });
+  const stopped = await send("stop-rules-concurrent", {
+    generation: otherGeneration,
+    observeSignal: true,
+  });
+  assert.equal(stopped.signalId, generation);
+  assert.equal(owners[1].stopped, true);
+  await send("close", { generation: otherGeneration });
+  await lifecycle.finishPhase(stage(5000));
+});
 
 test("R3.LC.6: first generation log failure survives successful final logs and cleanup", async (t) => {
   const failure = new Error("synthetic first generation log failure");
@@ -1944,15 +1895,9 @@ test("R3.LC.6: first generation log failure survives successful final logs and c
   await send("open");
   await send("close");
   await lifecycle.finishPhase(stage(5000));
-  const child = { exitCode: 0 };
-  let report;
-  await finalize(
-    child,
-    async (_path, content) => {
-      report = JSON.parse(content);
-    },
-    async () => events.push("remove project"),
-  );
+  const result = await finalize(async () => events.push("remove project"));
+  const { report } = result;
+  assert.equal(result.failure, failure);
   assert.deepEqual(checks, ["-holotes_e2e_000000000001-0", "-final"]);
   // Normal stop reserves Compose and confirmation. Final logs use short identity.
   assert.deepEqual(engineReserves, [2000 + 7500, undefined]);
@@ -1979,7 +1924,6 @@ test("R3.LC.6: first generation log failure survives successful final logs and c
   assert.deepEqual(report.primaryError, { message: failure.message });
   assert.equal(report.status, "failed");
   assert.equal(report.exitCode, 1);
-  assert.equal(child.exitCode, report.exitCode);
   assert.equal(report.cleanup, "passed");
   assert.deepEqual(report.cleanupErrors, []);
 });
@@ -2386,77 +2330,37 @@ test("direct SQL checks the original database after restart and closes on failur
 });
 
 test("R3.LC.3: phase failure interrupts the browser and cleanup retains the primary failure", async () => {
-  const file = ts.createSourceFile(
-    "e2e.mjs",
-    await readFile(new URL("./e2e.mjs", import.meta.url), "utf8"),
-    ts.ScriptTarget.Latest,
-    true,
-  );
-  const body = file.statements.find(
-    (node) =>
-      ts.isFunctionDeclaration(node) && node.name?.text === "exerciseUi",
-  ).body;
-  const loop = body.statements.find(
-    (node) =>
-      ts.isForOfStatement(node) && node.expression.getText() === "workload",
-  );
-  const parent = body.statements.find(
-    (node) =>
-      ts.isVariableStatement(node) &&
-      node.declarationList.declarations.some(
-        (item) => item.name.getText() === "parent",
-      ),
-  );
-  // Only the workload loop, after setup and auth-prep. Simulate a process
-  // exit distinct from the lifecycle error and a secondary recovery error.
-  const executeWorkload = new Function(
-    "checks",
-    "infrastructure",
-    "main",
-    "phaseFailure",
-    "browser",
-    "lifecycle",
-    "stage",
-    "controlErrors",
-    "describeError",
-    "diagnostic",
-    `return async (phases, workload, controlBudgetMs) => {
-      ${parent.getText()}
-      ${loop.getText()}
-    };`,
-  );
   const phaseFailure = new AbortController();
   const primary = new Error("worker lost");
   const events = [];
-  const run = executeWorkload(
+  const phases = {
+    functional: ["banking-statement", "c2-close"],
+    rules: ["rules"],
+  };
+  const dependencies = {
     checks,
-    async (name) => events.push(name),
-    stage(55000),
+    infrastructure: async (name) => events.push(name),
+    main: stage(55000),
     phaseFailure,
-    async (_list, phase, ids, parent) => {
+    browser: async (_list, phase, ids, parent) => {
       assert.deepEqual(ids, ["banking-statement"]);
       events.push(phase);
       phaseFailure.abort(primary);
       events.push(parent.signal.reason);
       throw new Error("browser exited");
     },
-    {
+    lifecycle: {
       async finishPhase(budget) {
         events.push(budget.signal.aborted);
         throw new Error("recovery failed");
       },
     },
-    stage,
-    [],
-    (error) => ({ message: error.message }),
-    {},
-  );
-  const phases = {
-    functional: ["banking-statement", "c2-close"],
-    rules: ["rules"],
+    controlErrors: [],
+    describeError: (error) => ({ message: error.message }),
+    diagnostic: {},
   };
   await assert.rejects(
-    run(phases, Object.keys(phases), 55000),
+    exerciseWorkload(phases, Object.keys(phases), dependencies),
     (error) => error === primary,
   );
   assert.deepEqual(events, ["c2-close", "functional", primary, false]);

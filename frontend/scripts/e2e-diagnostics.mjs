@@ -2,9 +2,20 @@
 // SPDX-FileCopyrightText: 2026 swgplaya
 
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, open, rm, link } from "node:fs/promises";
-import { basename, join, resolve } from "node:path";
+import { constants } from "node:fs";
+import {
+  link,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  realpath,
+  rm,
+} from "node:fs/promises";
+import { basename, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { imageIdPattern } from "./e2e-plan.mjs";
 
 const stages = ["verify", "runtime", "compose", "e2e"];
 const statuses = ["passed", "failed", "incomplete"];
@@ -92,6 +103,19 @@ const matcherNames = new Set([
   "toBeLessThan",
 ]);
 const idPattern = /^[a-z0-9][a-z0-9_-]{0,95}$/;
+const postgresTestNames = new Set([
+  "postgres_foundation",
+  "postgres_identity",
+  "postgres_banking",
+  "paired_session_isolation",
+  "identity::banking::bulk_import::bulk_contract",
+  "identity::banking::bulk_import::bulk_rollback",
+  "tz_fresh",
+  "tz_miss",
+  "tz_success",
+  "tz_refresh",
+  "tz_empty_upgrade",
+]);
 const sourceFiles = new Set([
   "frontend/e2e/scenario.ts",
   "frontend/e2e/rule-worker.ts",
@@ -108,7 +132,7 @@ const sourceFiles = new Set([
 const shaPattern = /^[a-f0-9]{64}$/;
 const versionPattern = /^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$/;
 const maxSummaryBytes = 256 * 1024;
-const maxEvents = 32;
+export const maxEvents = 32;
 export const observedFailureIds = new Set([
   "auth-prep",
   "jobs-late-202",
@@ -361,7 +385,7 @@ function safeLocation(file, line, column) {
     return false;
   return true;
 }
-function validPrimary(value) {
+export function validPrimary(value) {
   if (value === null) return true;
   if (
     !onlyKeys(value, [
@@ -435,19 +459,7 @@ function validPrimary(value) {
     return false;
   for (const key of ["expectedStatus", "actualStatus"])
     if (value[key] !== null && !integer(value[key], 100, 599)) return false;
-  if (
-    value.test !== null &&
-    ![
-      "postgres_foundation",
-      "paired_session_isolation",
-      "tz_fresh",
-      "tz_miss",
-      "tz_success",
-      "tz_refresh",
-      "tz_empty_upgrade",
-    ].includes(value.test)
-  )
-    return false;
+  if (value.test !== null && !postgresTestNames.has(value.test)) return false;
   return true;
 }
 
@@ -647,8 +659,11 @@ function validProcess(value) {
         )))
   );
 }
-function validReport(value) {
+function validReport(value, stage) {
   if (value === null) return true;
+  const validId = (id) =>
+    typeof id === "string" &&
+    (stage === "compose" ? postgresTestNames.has(id) : idPattern.test(id));
   if (
     !onlyKeys(value, [
       "state",
@@ -706,17 +721,10 @@ function validReport(value) {
   if (
     !Array.isArray(value.unexecutedIds) ||
     value.unexecutedIds.length > 10000 ||
-    value.unexecutedIds.some(
-      (id) => typeof id !== "string" || !idPattern.test(id),
-    )
+    !value.unexecutedIds.every(validId)
   )
     return false;
-  if (
-    value.lastStarted !== null &&
-    (typeof value.lastStarted !== "string" ||
-      !idPattern.test(value.lastStarted))
-  )
-    return false;
+  if (value.lastStarted !== null && !validId(value.lastStarted)) return false;
   if (!Array.isArray(value.failures) || value.failures.length > 10000)
     return false;
   return value.failures.every(
@@ -729,8 +737,7 @@ function validReport(value) {
         "retry",
         "durationMs",
       ]) &&
-      typeof item.id === "string" &&
-      idPattern.test(item.id) &&
+      validId(item.id) &&
       integer(item.attempts, 0, 100) &&
       testStatuses.includes(item.status) &&
       typeof item.executed === "boolean" &&
@@ -920,7 +927,7 @@ export function validateDiagnostic(value) {
     !statuses.includes(value.status) ||
     !phases.includes(value.phase) ||
     !validProcess(value.process) ||
-    !validReport(value.report) ||
+    !validReport(value.report, value.stage) ||
     !validPrimary(value.primary) ||
     !Array.isArray(value.secondary) ||
     value.secondary.length > maxEvents ||
@@ -941,7 +948,15 @@ export function validateDiagnostic(value) {
       ].includes(value.evidence.code))
   )
     throw new Error("invalid-diagnostic-schema");
-  const observedFailures = [value.primary, ...value.secondary].filter(
+  const failures = [value.primary, ...value.secondary];
+  const ordered =
+    value.primary?.sequence === undefined ? value.secondary : failures;
+  if (
+    ordered.some((failure) => failure?.sequence !== undefined) &&
+    ordered.some((failure, index) => failure?.sequence !== index + 1)
+  )
+    throw new Error("invalid-diagnostic-consistency");
+  const observedFailures = failures.filter(
     (failure) => failure?.observation !== undefined,
   );
   if (
@@ -1008,10 +1023,18 @@ export function validateDiagnostic(value) {
   )
     throw new Error("invalid-diagnostic-version");
   if (
+    (value.stage === "compose" &&
+      value.report?.unknown !== undefined &&
+      !validPostgresCounts(value.report)) ||
     (value.status === "passed" &&
       (value.primary !== null ||
+        value.secondary.length !== 0 ||
         !["passed", "not-run"].includes(value.cleanup.status) ||
+        (value.stage === "compose" &&
+          value.report !== null &&
+          value.report.status !== "passed") ||
         value.evidence.complete !== true)) ||
+    (value.evidence.complete && value.evidence.truncated) ||
     (value.cleanup.confirmed &&
       (value.cleanup.status !== "passed" ||
         (value.cleanup.remaining &&
@@ -1024,6 +1047,32 @@ export function validateDiagnostic(value) {
   )
     throw new Error("invalid-diagnostic-consistency");
   return value;
+}
+
+function validPostgresCounts(report) {
+  const { selected, executed, passed, failed, unexecuted, unknown } = report;
+  const names = [report.lastStarted, ...report.unexecutedIds];
+  const failedNames = report.failures.map(({ id }) => id);
+  return (
+    [1, 4].includes(selected) &&
+    [executed, passed, failed, unexecuted].every(Number.isInteger) &&
+    executed === passed + failed &&
+    selected === executed + unexecuted &&
+    failed === failedNames.length &&
+    unexecuted === report.unexecutedIds.length &&
+    new Set([...report.unexecutedIds, ...failedNames]).size ===
+      unexecuted + failed &&
+    unknown <= unexecuted &&
+    report.state === (unknown ? "invalid-schema" : "valid") &&
+    report.status === (passed === selected ? "passed" : "failed") &&
+    (executed === 0) === (report.lastStarted === null) &&
+    !report.unexecutedIds.includes(report.lastStarted) &&
+    [...names.filter((name) => name !== null), ...failedNames].every((name) =>
+      postgresTestNames.has(name),
+    ) &&
+    report.skipped === 0 &&
+    report.extra === 0
+  );
 }
 
 function locationFrom(error, step, test) {
@@ -1211,6 +1260,11 @@ export async function writeDiagnostic(path, input) {
   }
   if (Buffer.byteLength(serialized) > maxSummaryBytes)
     throw new Error("diagnostic-too-large");
+  await writeExclusive(path, serialized);
+  return projected;
+}
+
+async function writeExclusive(path, serialized) {
   const parent = await lstat(resolve(path, ".."));
   if (!parent.isDirectory() || parent.isSymbolicLink())
     throw new Error("invalid-diagnostic-directory");
@@ -1224,11 +1278,128 @@ export async function writeDiagnostic(path, input) {
     handle = undefined;
     await link(temp, path);
     await rm(temp, { force: true });
-    return projected;
   } catch (error) {
     await handle?.close().catch(() => {});
     await rm(temp, { force: true }).catch(() => {});
     throw error;
+  }
+}
+
+export const artifactChannel = "HOLOTES_E2E_ARTIFACT_RESULT_DIR";
+const artifactResultFile = "image.json";
+const maxArtifactBytes = 256;
+
+function artifactRecord(target, id, state) {
+  if (
+    !["verify", "runtime"].includes(target) ||
+    typeof id !== "string" ||
+    !imageIdPattern.test(id) ||
+    id.length !== 71 ||
+    !["built", "available"].includes(state)
+  )
+    throw new Error("invalid-artifact-record");
+  return JSON.stringify({ target, id, state }) + "\n";
+}
+
+async function artifactDirectory(path) {
+  const info = await lstat(path);
+  if (
+    !info.isDirectory() ||
+    !isAbsolute(path) ||
+    !/^holotes-artifact-[A-Za-z0-9]{6}$/.test(basename(path)) ||
+    (await realpath(path)) !== path ||
+    (process.platform !== "win32" && (info.mode & 0o077) !== 0)
+  )
+    throw new Error("invalid-artifact-directory");
+  return info;
+}
+
+export async function writeArtifactResult(directory, target, { id, state }) {
+  await artifactDirectory(directory);
+  await writeExclusive(
+    join(directory, artifactResultFile),
+    artifactRecord(target, id, state),
+  );
+}
+
+function sameFile(current, original) {
+  return current.dev === original.dev && current.ino === original.ino;
+}
+
+async function readArtifactResult(directory, original, target, expected) {
+  const current = await artifactDirectory(directory);
+  const entries = await readdir(directory);
+  if (
+    !sameFile(current, original) ||
+    entries.length !== 1 ||
+    entries[0] !== artifactResultFile
+  )
+    throw new Error("invalid-artifact-directory");
+  const path = join(directory, artifactResultFile);
+  const info = await lstat(path);
+  if (!info.isFile() || info.nlink !== 1 || info.size > maxArtifactBytes)
+    throw new Error("invalid-artifact-file");
+  const handle = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const opened = await handle.stat();
+    if (
+      !opened.isFile() ||
+      !sameFile(opened, info) ||
+      opened.nlink !== 1 ||
+      opened.size > maxArtifactBytes
+    )
+      throw new Error("invalid-artifact-file");
+    const bytes = Buffer.alloc(maxArtifactBytes + 1);
+    const { bytesRead } = await handle.read(bytes);
+    if (
+      bytesRead !== opened.size ||
+      bytesRead > maxArtifactBytes ||
+      !sameFile(await artifactDirectory(directory), original)
+    )
+      throw new Error("invalid-artifact-file");
+    const text = bytes.toString("utf8", 0, bytesRead);
+    const value = JSON.parse(text);
+    if (
+      text !== artifactRecord(target, value?.id, value?.state) ||
+      (expected.id && value.id !== expected.id) ||
+      (expected.state && value.state !== expected.state)
+    )
+      throw new Error("invalid-artifact-record");
+    return value.id;
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function withArtifactResult(parent, target, expected, child) {
+  const directory = await mkdtemp(
+    join(await realpath(parent), "holotes-artifact-"),
+  );
+  const original = await artifactDirectory(directory);
+  try {
+    const result = await child(directory);
+    if (result.outcome === "passed") {
+      try {
+        result.artifact = await readArtifactResult(
+          directory,
+          original,
+          target,
+          expected,
+        );
+      } catch {
+        result.outcome = "failed";
+        result.code = 1;
+        result.stderr = "artifact-result-invalid\n";
+      }
+    }
+    return result;
+  } finally {
+    const current = await lstat(directory).catch(() => null);
+    if (current?.isDirectory() && sameFile(current, original))
+      await rm(directory, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -1337,42 +1508,6 @@ export async function finalizePublicDiagnostics(
   return safe.length;
 }
 
-export async function extractPreparedArtifact(path, target) {
-  if (!["verify", "runtime"].includes(target))
-    throw new Error("invalid-artifact-target");
-  const info = await lstat(path);
-  if (!info.isFile() || info.isSymbolicLink() || info.size > 8 * 1024 * 1024)
-    throw new Error("invalid-artifact-output");
-  const handle = await open(path, "r");
-  let text;
-  try {
-    const opened = await handle.stat();
-    if (
-      !opened.isFile() ||
-      opened.ino !== info.ino ||
-      opened.dev !== info.dev ||
-      opened.size > 8 * 1024 * 1024
-    )
-      throw new Error("invalid-artifact-output");
-    text = (await handle.readFile()).toString("utf8");
-  } finally {
-    await handle.close();
-  }
-  if (text.split(/\r?\n/).some((line) => /^::error(?:\s|$)/.test(line)))
-    throw new Error("invalid-artifact-output");
-  const artifacts = text
-    .split(/\r?\n/)
-    .filter((line) => /^Artifact\s/.test(line));
-  if (artifacts.length !== 1) throw new Error("invalid-artifact-count");
-  const match = artifacts[0].match(
-    new RegExp(
-      `^Artifact ${target} (sha256:[a-f0-9]{64}) \\((?:built|available)\\)$`,
-    ),
-  );
-  if (!match) throw new Error("invalid-artifact-record");
-  return match[1];
-}
-
 export async function readSourceSetId(path, stage) {
   if (!["verify", "runtime"].includes(stage))
     throw new Error("invalid-diagnostic-stage");
@@ -1407,21 +1542,6 @@ if (
       process.exitCode = 1;
     }
   } else if (
-    process.argv[2] === "--extract-artifact" &&
-    process.argv.length === 5
-  ) {
-    try {
-      process.stdout.write(
-        (await extractPreparedArtifact(
-          resolve(process.argv[3]),
-          process.argv[4],
-        )) + "\n",
-      );
-    } catch {
-      process.stderr.write("artifact-output-invalid\n");
-      process.exitCode = 1;
-    }
-  } else if (
     process.argv[2] === "--source-set-id" &&
     process.argv.length === 5
   ) {
@@ -1438,4 +1558,170 @@ if (
     process.stderr.write("diagnostics invalid-command\n");
     process.exitCode = 2;
   }
+}
+
+export async function savePublicDiagnostic({
+  diagnostic,
+  plan,
+  id,
+  outputDirectory,
+  failure,
+  finalCleanupErrors,
+  ownership,
+  temporaryImages,
+  standAttempted,
+  runtimeImage,
+  webImage,
+  resolvedArtifacts,
+  environment = process.env,
+}) {
+  const stage = plan.prepare ?? plan.verifyArtifact;
+  const stageName = ["verify", "runtime"].includes(stage) ? stage : "e2e";
+  const processData = diagnostic.playwright?.process ?? null;
+  const direct = diagnostic.results?.[diagnostic.failedCheckId];
+  const primary =
+    diagnostic.playwright?.primary ??
+    (failure === undefined
+      ? null
+      : {
+          kind:
+            direct?.status === "timedOut" || processData?.outcome === "timeout"
+              ? "timeout"
+              : direct?.assertion
+                ? "assertion"
+                : "unknown",
+          id: diagnostic.failedCheckId ?? null,
+          retry: diagnostic.failedCheckId ? 0 : null,
+          status: direct?.status ?? null,
+          matcher: null,
+          file: null,
+          line: null,
+          column: null,
+          source: null,
+          operation: null,
+          service: null,
+          exit: Number.isInteger(diagnostic.playwright?.process?.code)
+            ? diagnostic.playwright.process.code
+            : null,
+          code: ["output-limit", "timeout", "spawn-error"].includes(
+            diagnostic.playwright?.process?.outcome,
+          )
+            ? diagnostic.playwright.process.outcome
+            : "unknown",
+          sqlState: null,
+          health: null,
+          oomKilled: null,
+          expectedStatus: null,
+          actualStatus: null,
+          test: null,
+        });
+  const cleanupConfirmed =
+    diagnostic.cleanup === "passed" &&
+    finalCleanupErrors.length === 0 &&
+    ownership.unresolved().length === 0;
+  const cleanupInventory = diagnostic.ownership?.inventory;
+  const remaining =
+    cleanupInventory &&
+    ["containers", "networks", "volumes"].every((key) =>
+      Array.isArray(cleanupInventory[key]?.resources),
+    )
+      ? {
+          containers: cleanupInventory.containers.resources.length,
+          networks: cleanupInventory.networks.resources.length,
+          volumes: cleanupInventory.volumes.resources.length,
+          images: temporaryImages.size,
+        }
+      : null;
+  const cleanupCodes = [];
+  if (ownership.unresolved().length) cleanupCodes.push("late-operation");
+  if (!remaining) cleanupCodes.push("inventory-unknown");
+  if (finalCleanupErrors.length && !cleanupCodes.length)
+    cleanupCodes.push("docker-error");
+  const input = {
+    schema: 1,
+    stage: stageName,
+    status:
+      failure === undefined && diagnostic.status === "passed"
+        ? "passed"
+        : failure === undefined
+          ? "incomplete"
+          : "failed",
+    phase:
+      diagnostic.failurePhase ??
+      diagnostic.playwright?.phase ??
+      diagnostic.currentPhase,
+    process: processData,
+    report: diagnostic.playwright?.report ?? null,
+    primary,
+    secondary: diagnostic.playwright?.secondary ?? [],
+    cleanup: {
+      status:
+        diagnostic.cleanup === "passed"
+          ? "passed"
+          : diagnostic.cleanup === "failed"
+            ? "failed"
+            : !standAttempted
+              ? "not-run"
+              : "unknown",
+      confirmed: cleanupConfirmed,
+      remaining,
+      unknownOperations: ownership.unresolved().length,
+      errors: cleanupCodes,
+    },
+    evidence: {
+      complete:
+        failure === undefined
+          ? diagnostic.collectionFailed !== true &&
+            diagnostic.playwright?.truncated !== true
+          : diagnostic.playwright?.evidenceComplete === true &&
+            diagnostic.collectionFailed !== true,
+      truncated: diagnostic.playwright?.truncated === true,
+      ...(diagnostic.playwright?.evidenceCode
+        ? { code: diagnostic.playwright.evidenceCode }
+        : diagnostic.collectionFailed ||
+            (failure !== undefined && !diagnostic.playwright)
+          ? { code: "diagnostics-incomplete" }
+          : {}),
+    },
+    runId: id.match(/[a-f0-9]{12}$/)?.[0],
+    commit: environment.GITHUB_SHA,
+    sourceSetId: diagnostic.sourceSetId,
+    images: {
+      runtime:
+        runtimeImage ??
+        (plan.prepare === "runtime"
+          ? (resolvedArtifacts?.runtime?.id ?? null)
+          : null),
+      web: webImage ?? null,
+      verify:
+        plan.prepare === "verify" || plan.verifyArtifact === "verify"
+          ? (resolvedArtifacts?.verify?.id ?? null)
+          : null,
+    },
+    versions: {
+      node: process.version,
+      playwright: diagnostic.checks?.playwright ?? null,
+      os: process.platform,
+      arch: process.arch,
+    },
+  };
+  const target =
+    environment.GITHUB_ACTIONS === "true" && environment.RUNNER_TEMP
+      ? join(environment.RUNNER_TEMP, "holotes-public", `${stageName}.json`)
+      : join(outputDirectory, "diagnostics-v1.json");
+  try {
+    const projected = projectDiagnostic(input);
+    await writeDiagnostic(target, projected);
+    const summary = formatDiagnosticSummary(projected);
+    if (summary) console.error(summary);
+  } catch {
+    diagnostic.diagnosticsWriteFailed = true;
+    console.error("diagnostics-write-failed");
+    if (failure === undefined) {
+      failure = new Error("diagnostics-write-failed");
+      diagnostic.status = "failed";
+      diagnostic.exitCode = 1;
+    }
+  }
+  return failure;
 }

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { timers, classify, scenarios } from "./e2e-budgets.mjs";
+import { timers, scenarios } from "./e2e-budgets.mjs";
 import { selectScenarios } from "./e2e-plan.mjs";
 import { stage } from "./e2e-process.mjs";
 
@@ -72,8 +72,7 @@ export function incomplete() {
   };
 }
 
-export function selectionFor(plan, inventory) {
-  const classification = classify(inventory);
+export function selectionFor(plan, inventory, classification) {
   const baseline = classification.baseline.filter(
     (id) => scenarios[id].kind !== "mixed",
   );

@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 import assert from "node:assert/strict";
-import { createServer, isIP } from "node:net";
+import { createServer } from "node:net";
 import { request } from "node:http";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stage } from "./e2e-process.mjs";
-import { declarations } from "./e2e-test-declarations.mjs";
+import { prepareSqlEngine, socketFor } from "./e2e-sql-engine.mjs";
 
 export const execId = "e".repeat(64);
 export const origin = "https://example.test";
@@ -154,39 +154,17 @@ export async function ipcEngine(t) {
     await new Promise((resolve) => server.close(resolve));
     assert.equal(leaked, 0, "client sockets at teardown");
   });
-  const { prepareSqlEngine, socketFor } = await declarations(
-    "./e2e-sql-engine.mjs",
-    [
-      "api",
-      "compose",
-      "limit",
-      "socketFor",
-      "fullId",
-      "compareVersion",
-      "multiplexed",
-      "checkBudget",
-      "exchange",
-      "verifyServer",
-      "prepareSqlEngine",
-    ],
-    {
-      isIP,
-      request(options) {
-        paths.push(options.socketPath);
-        const req = request({ ...options, socketPath: path });
-        if (options.path.endsWith("/start"))
-          req.once("upgrade", (_reply, _channel, head) =>
-            state.onUpgrade?.(head),
-          );
-        req.once("socket", (socket) => {
-          clients.add(socket);
-          socket.once("close", () => clients.delete(socket));
-        });
-        return req;
-      },
-    },
-    "({prepareSqlEngine,socketFor})",
-  );
+  function connect(options) {
+    paths.push(options.socketPath);
+    const req = request({ ...options, socketPath: path });
+    if (options.path.endsWith("/start"))
+      req.once("upgrade", (_reply, _channel, head) => state.onUpgrade?.(head));
+    req.once("socket", (socket) => {
+      clients.add(socket);
+      socket.once("close", () => clients.delete(socket));
+    });
+    return req;
+  }
   state.socketFor = socketFor;
   state.engine = {
     id: "engine",
@@ -196,6 +174,6 @@ export async function ipcEngine(t) {
         : "unix:///var/run/docker.sock",
   };
   state.prepare = () =>
-    prepareSqlEngine(state.engine, stage(55000), state.diagnostic);
+    prepareSqlEngine(state.engine, stage(55000), state.diagnostic, connect);
   return state;
 }

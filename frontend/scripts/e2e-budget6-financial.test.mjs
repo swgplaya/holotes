@@ -3,32 +3,46 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import { assertSuccessfulImportFinancials } from "../e2e/banking-evidence.ts";
 
-const spec = new URL("../e2e/banking.spec.ts", import.meta.url);
-const source = await readFile(spec, "utf8");
-const helperStart = source.indexOf(
-  "function assertSuccessfulImportFinancials(",
-);
-const helperEnd = source.indexOf("\n}\n\n// Collector budgets", helperStart);
-assert.ok(
-  helperStart >= 0 && helperEnd > helperStart,
-  "financial assertion helper must remain discoverable",
-);
-let body = source.slice(
-  source.indexOf("\n  const result", helperStart),
-  helperEnd,
-);
-body = body.replace("payload as ConfirmImportResult", "payload");
-const syntheticAssertion = new Function(
-  "expect",
-  "financial",
-  "payload",
-  "candidate",
-  "rows",
-  "cumulativeRows",
-  "cumulativeBatches",
-  body,
-);
+test("both import scenarios supply financial expectations to the shared assertion", async () => {
+  const source = await readFile(
+    new URL("../e2e/banking.spec.ts", import.meta.url),
+    "utf8",
+  );
+  // Keep each match within its top-level declaration.
+  const beforeClose = String.raw`(?:(?!^}(?:\);)?\r?$).)*?`;
+  const observeSuccess = String.raw`^      const unexpected = await importObservation\(\s*confirmed,\s*candidate\.id,\s*key,\s*"normal",\s*principal\.id,\s*undefined,\s*`;
+
+  assert.ok(
+    new RegExp(
+      String.raw`^async function importObservation\(${beforeClose}^  if \(status === 200\) \{(?:(?!^  }).)*?` +
+        String.raw`^    if \(financial\)\s+assertSuccessfulImportFinancials\(\s*observation\.financial,\s*payload,\s*financial\.candidate,` +
+        String.raw`\s*financial\.rows,\s*financial\.cumulativeRows,\s*financial\.cumulativeBatches,\s*\);`,
+      "ms",
+    ).test(source),
+    "importObservation must pass the successful response and financial data to the assertion",
+  );
+  assert.ok(
+    new RegExp(
+      String.raw`^test\("release import measurements ${beforeClose}` +
+        String.raw`^      const financial = \{\s*candidate,\s*rows: count,\s*cumulativeRows: count,\s*cumulativeBatches: 1,\s*marker,\s*\};\s*` +
+        observeSuccess +
+        String.raw`financial,\s*\);`,
+      "ms",
+    ).test(source),
+    "release import must pass the single batch's financial expectations",
+  );
+  assert.ok(
+    new RegExp(
+      String.raw`^test\("standard import performance baseline ${beforeClose}` +
+        observeSuccess +
+        String.raw`\{\s*candidate,\s*rows: count,\s*cumulativeRows,\s*cumulativeBatches: run,\s*marker,\s*\},\s*\);`,
+      "ms",
+    ).test(source),
+    "standard import must pass cumulative rows and the current batch count",
+  );
+});
 
 const uuid = "11111111-1111-4111-8111-111111111111";
 function fixture() {
@@ -54,20 +68,8 @@ function fixture() {
     cumulativeBatches: 1,
   };
 }
-function expect(actual) {
-  return {
-    toBe: (expected) => assert.strictEqual(actual, expected),
-    toEqual: (expected) => assert.deepStrictEqual(actual, expected),
-    toMatch: (expected) => assert.match(actual, expected),
-    toMatchObject: (expected) => {
-      for (const [key, value] of Object.entries(expected))
-        assert.deepStrictEqual(actual?.[key], value);
-    },
-  };
-}
 function run(value) {
-  syntheticAssertion(
-    expect,
+  assertSuccessfulImportFinancials(
     value.financial,
     value.payload,
     value.candidate,
@@ -77,26 +79,19 @@ function run(value) {
   );
 }
 
-test("the original and standard import paths share the financial assertion helper", () => {
-  const observation = source.slice(
-    source.indexOf("async function importObservation("),
-    source.indexOf("async function workloadJson("),
-  );
-  const original = source.slice(
-    source.indexOf('test("release import measurements'),
-    source.indexOf('test("standard import performance baseline'),
-  );
-  const standard = source.slice(
-    source.indexOf('test("standard import performance baseline'),
-  );
-  assert.match(observation, /assertSuccessfulImportFinancials\(/);
-  assert.match(observation, /if \(financial\)/);
-  assert.match(
-    original,
-    /const financial\s*=\s*\{[\s\S]*?cumulativeBatches:\s*1/,
-  );
-  assert.match(original, /importObservation\([\s\S]*?financial\s*,\s*\)/);
-  assert.match(standard, /importObservation\([\s\S]*?cumulativeBatches:\s*run/);
+test("a later import tracks batch counts independently of cumulative facts", () => {
+  const value = fixture();
+  value.cumulativeRows = 12;
+  value.cumulativeBatches = 2;
+  Object.assign(value.financial.facts, {
+    count: "12",
+    unique: "12",
+    minor: "1200",
+  });
+  value.financial.history_count = "2";
+  run(value);
+  value.financial.facts.minor = "500";
+  assert.throws(() => run(value));
 });
 
 test("synthetic financial fixture passes and each financial invariant rejects an isolated mutation", () => {

@@ -150,3 +150,104 @@ if (
       throw new Error("Unknown migration ledger command");
   }
 }
+
+export const standDatabase = "holotes_dev";
+const cloneName = /^holotes_e2e_[a-f0-9]{12}$/;
+export const adminRole = "holotes_bootstrap";
+export const observerRole = "holotes_e2e_observer";
+
+export function templateName(id) {
+  return `holotes_e2e_template_${id.slice(-12)}`;
+}
+
+export function knownDatabase(id, database) {
+  if (
+    !["postgres", standDatabase, templateName(id)].includes(database) &&
+    !cloneName.test(database)
+  )
+    throw new Error("Invalid disposable database identity");
+}
+
+export async function boundedSql(
+  { id, currentDbContainer, verifyEngine, engineCommand },
+  budget,
+  database,
+  statement,
+  marker,
+  role = adminRole,
+) {
+  knownDatabase(id, database);
+  budget.signal.throwIfAborted();
+  await verifyEngine(budget, budget.infrastructure ? 1000 : undefined); // SQL exec
+  const dbContainer = currentDbContainer();
+  if (!/^[a-f0-9]{64}$/.test(dbContainer ?? ""))
+    throw new Error("No pinned PostgreSQL container");
+  const { argv, pgOptions } = sqlCommand(
+    budget,
+    database,
+    statement,
+    marker,
+    role,
+  );
+  return engineCommand(
+    budget,
+    ["exec", "-e", pgOptions, dbContainer, ...argv],
+    "execute disposable SQL",
+  );
+}
+
+export function sqlCommand(budget, database, statement, marker, role) {
+  const remainingMs = Math.max(
+    1,
+    Math.floor(budget.deadline - performance.now() - 500),
+  );
+  const guard = `DO $guard$ BEGIN
+    IF current_database() <> '${database}' OR session_user <> '${role}'
+       OR current_user <> '${role}'${
+         marker === undefined
+           ? ""
+           : ` OR shobj_description((SELECT oid FROM pg_database WHERE datname=current_database()), 'pg_database')
+            IS DISTINCT FROM '${marker}'`
+       }
+    THEN RAISE EXCEPTION 'Unexpected disposable SQL connection'; END IF;
+    END $guard$`;
+  // Two -c arguments share the connection. ON_ERROR_STOP prevents executing
+  // the statement after a failed guard. No psql startup or backslash command.
+  if (
+    typeof statement !== "string" ||
+    !statement.trim() ||
+    statement.trimStart().startsWith("\\")
+  )
+    throw new Error("Invalid disposable SQL statement");
+  return {
+    pgOptions: `PGOPTIONS=-c statement_timeout=${remainingMs}`,
+    argv: [
+      "psql",
+      "-XqAt",
+      "-h",
+      "/var/run/postgresql",
+      "-v",
+      "ON_ERROR_STOP=1",
+      "-U",
+      role,
+      "-d",
+      database,
+      "-c",
+      guard,
+      "-c",
+      statement,
+    ],
+  };
+}
+
+export async function assertNoClients(id, boundedSql, budget, database) {
+  knownDatabase(id, database);
+  if (
+    (await boundedSql(
+      budget,
+      "postgres",
+      `SELECT count(*) FROM pg_stat_activity WHERE datname='${database}' AND backend_type='client backend'`,
+    )) !== "0"
+  )
+    throw new Error(`Cannot establish PostgreSQL quiescence for ${database}`);
+}

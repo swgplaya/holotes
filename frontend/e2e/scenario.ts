@@ -11,6 +11,11 @@ import {
   test as base,
   expect,
   type BrowserContext,
+  type Fixtures,
+  type PlaywrightTestArgs,
+  type PlaywrightTestOptions,
+  type PlaywrightWorkerArgs,
+  type PlaywrightWorkerOptions,
   type Page,
   type Request as PlaywrightRequest,
 } from "@playwright/test";
@@ -280,11 +285,256 @@ async function fixturePhase<T>(
   }
 }
 
-export const test = base.extend<{
+type ScenarioFixtures = {
   scenarioOwner: ScenarioOwner;
   scenario: ReturnType<typeof ruleJobBarrier> | undefined;
-  ci9Observation: void;
-}>({
+};
+
+export function scenarioFixtures(newGeneration = randomUUID) {
+  return {
+    scenarioOwner: [
+      async ({ browser }, use, info) => {
+        const started = performance.now();
+        const owner: ScenarioOwner = {
+          generation: newGeneration(),
+          requested: false,
+          audit: false,
+        };
+        const setupMs = performance.now() - started;
+        try {
+          await use(owner);
+        } finally {
+          activeHandle = undefined;
+          if (owner.requested) {
+            const deadline = performance.now() + 55_000 - setupMs;
+            let failure: unknown;
+            const attempt = async (
+              phase: string,
+              action: () => Promise<unknown>,
+            ) => {
+              try {
+                await fixturePhase(owner, phase, deadline, action);
+              } catch (error) {
+                failure ??= error;
+              }
+            };
+            if (owner.audit && info.status === info.expectedStatus)
+              await attempt("audit", () =>
+                control("audit", owner.generation, deadline),
+              );
+            const barrier = owner.barrier;
+            if (barrier)
+              await attempt("cancel", () => barrier.cancel(deadline));
+            await attempt("contexts", async () => {
+              const results = await Promise.allSettled(
+                browser.contexts().map((context) => context.close()),
+              );
+              for (const result of results)
+                if (result.status === "rejected") throw result.reason;
+            });
+            await attempt("close", () =>
+              control("close", owner.generation, deadline),
+            );
+            if (failure) throw failure;
+          }
+        }
+      },
+      { timeout: 60_000 },
+    ],
+    scenario: [
+      async ({ browser, baseURL, scenarioOwner }, use, info) => {
+        if (info.config.workers !== 1)
+          throw new Error(
+            "The shared scenario stand requires exactly one worker",
+          );
+        const hasCase = (id: string) => info.tags.includes(`@case-${id}`);
+        if (!process.env.HOLOTES_E2E_CONTROL) {
+          if (!hasCase("setup") && !hasCase("auth-prep"))
+            throw new Error(
+              "Functional scenarios require an isolated database controller",
+            );
+          await use(undefined);
+          return;
+        }
+        const concurrent = hasCase("rules-concurrent");
+        const { generation } = scenarioOwner;
+        const start = performance.now();
+        const deadline = start + 57_000;
+        const setupDeadline = start + 60_000;
+        const remaining = (limit = 60_000) => {
+          const timeout = Math.min(
+            limit,
+            Math.floor(setupDeadline - performance.now()),
+          );
+          if (timeout <= 0)
+            throw new Error("Scenario preparation budget exhausted");
+          return timeout;
+        };
+        const prepare = <T>(phase: string, action: () => Promise<T>) =>
+          fixturePhase(scenarioOwner, phase, setupDeadline, async () => {
+            remaining();
+            return action();
+          });
+        const { epoch } = await prepare("begin", () =>
+          control("begin", generation, deadline),
+        );
+        if (
+          typeof epoch !== "number" ||
+          !Number.isSafeInteger(epoch) ||
+          epoch < 0
+        )
+          throw new Error("Invalid scenario controller epoch");
+        scenarioOwner.requested = true;
+        const { handle, barrier, containers } = await fixturePhase(
+          scenarioOwner,
+          "open",
+          deadline,
+          async () => {
+            const opened = await control(
+              concurrent
+                ? "open-rules-concurrent"
+                : hasCase("clear-classified")
+                  ? "open-clear-classified"
+                  : "open",
+              generation,
+              deadline,
+              epoch,
+            );
+            scenarioOwner.epoch = opened.handle?.epoch;
+            return opened;
+          },
+        ).catch((error: unknown) => {
+          if (error instanceof OpenRejected) scenarioOwner.requested = false;
+          throw error;
+        });
+        if (
+          !handle ||
+          !/^holotes_e2e_[0-9a-f]{12}$/.test(handle.database) ||
+          handle.runId !== process.env.HOLOTES_E2E_PROJECT ||
+          handle.generation !== generation ||
+          handle.epoch !== epoch + 1 ||
+          handle.role !== "holotes_e2e_observer" ||
+          handle.engineId !== process.env.HOLOTES_E2E_ENGINE_ID ||
+          !/^sha256:[a-f0-9]{64}$/.test(handle.image)
+        )
+          throw new Error("Invalid scenario database");
+        if (
+          concurrent !== Boolean(barrier) ||
+          (barrier && (!barrier.directory || !uuidPattern.test(barrier.runId)))
+        )
+          throw new Error("Invalid scenario barrier");
+        if (
+          !containers ||
+          (["server", "db", "web"] as const).some(
+            (service) =>
+              containers[service] !== handle[service] ||
+              !/^[a-f0-9]{64}$/.test(handle[service]),
+          )
+        )
+          throw new Error("Invalid owned scenario containers");
+        if (activeHandle !== undefined)
+          throw new Error(
+            "A database is already bound to the scenario fixture",
+          );
+        activeHandle = Object.freeze(handle);
+        scenarioOwner.barrier =
+          barrier &&
+          ruleJobBarrier(barrier, async (limit) => {
+            await control("stop-rules-concurrent", generation, limit);
+          });
+        const accounts =
+          hasCase("identity-replaced-session") ||
+          hasCase("identity-revoke-stale")
+            ? ["identity-race-old", "identity-race-new"]
+            : hasCase("identity-two-devices") ||
+                hasCase("identity-password-list") ||
+                hasCase("identity-password-stale") ||
+                hasCase("identity-password-current") ||
+                info.tags.some((tag) =>
+                  tag.startsWith("@case-identity-rotate-"),
+                ) ||
+                hasCase("identity-revoke-focus") ||
+                hasCase("identity-revoke-current")
+              ? ["identity-sessions"]
+              : hasCase("clear-session-switch-poll")
+                ? ["clear-late-poll"]
+                : [];
+        if (accounts.length) {
+          const context = await prepare("context", () =>
+            browser.newContext({
+              baseURL,
+              ignoreHTTPSErrors: true,
+            }),
+          );
+          try {
+            const page = await prepare("page", () => context.newPage());
+            await prepare("navigation", () =>
+              page.goto("/", { timeout: remaining() }),
+            );
+            await prepare("login", async () => {
+              await page
+                .getByLabel("Логин", { exact: true })
+                .fill("e2e-admin", { timeout: remaining() });
+              await page
+                .getByLabel("Пароль", { exact: true })
+                .fill(process.env.HOLOTES_E2E_PASSWORD!, {
+                  timeout: remaining(),
+                });
+              await page
+                .getByRole("button", { name: "Войти", exact: true })
+                .click({ timeout: remaining() });
+              await expect(page.getByRole("navigation")).toBeVisible({
+                timeout: remaining(5000),
+              });
+            });
+            const proof = await prepare("csrf", async () =>
+              (
+                await page.request.get("/api/v1/auth/csrf", {
+                  timeout: remaining(30000),
+                })
+              ).json(),
+            );
+            await prepare("users", async () => {
+              for (const login of accounts) {
+                const response = await page.request.post("/api/v1/users", {
+                  timeout: remaining(30000),
+                  headers: {
+                    origin: baseURL!,
+                    "x-csrf-token": proof.csrf_token,
+                  },
+                  data: {
+                    login,
+                    role: "administrator",
+                    password: process.env.HOLOTES_E2E_PASSWORD,
+                  },
+                });
+                expect(response.status()).toBe(201);
+              }
+            });
+          } finally {
+            await fixturePhase(
+              scenarioOwner,
+              "context-close",
+              setupDeadline,
+              () => context.close(),
+            );
+          }
+        }
+        remaining();
+        scenarioOwner.audit = hasCase("identity-admin");
+        await use(scenarioOwner.barrier);
+      },
+      { auto: true, timeout: 60_000 },
+    ],
+  } satisfies Fixtures<
+    ScenarioFixtures,
+    Record<never, never>,
+    PlaywrightTestArgs & PlaywrightTestOptions,
+    PlaywrightWorkerArgs & PlaywrightWorkerOptions
+  >;
+}
+
+export const ci9Fixtures = {
   ci9Observation: [
     async ({ browser, context }, use, info) => {
       const ci = process.env.GITHUB_ACTIONS === "true";
@@ -2052,233 +2302,16 @@ export const test = base.extend<{
     },
     { auto: true },
   ],
-  scenarioOwner: [
-    async ({ browser }, use, info) => {
-      const started = performance.now();
-      const owner: ScenarioOwner = {
-        generation: randomUUID(),
-        requested: false,
-        audit: false,
-      };
-      const setupMs = performance.now() - started;
-      try {
-        await use(owner);
-      } finally {
-        activeHandle = undefined;
-        if (owner.requested) {
-          const deadline = performance.now() + 55_000 - setupMs;
-          let failure: unknown;
-          const attempt = async (
-            phase: string,
-            action: () => Promise<unknown>,
-          ) => {
-            try {
-              await fixturePhase(owner, phase, deadline, action);
-            } catch (error) {
-              failure ??= error;
-            }
-          };
-          if (owner.audit && info.status === info.expectedStatus)
-            await attempt("audit", () =>
-              control("audit", owner.generation, deadline),
-            );
-          const barrier = owner.barrier;
-          if (barrier) await attempt("cancel", () => barrier.cancel(deadline));
-          await attempt("contexts", async () => {
-            const results = await Promise.allSettled(
-              browser.contexts().map((context) => context.close()),
-            );
-            for (const result of results)
-              if (result.status === "rejected") throw result.reason;
-          });
-          await attempt("close", () =>
-            control("close", owner.generation, deadline),
-          );
-          if (failure) throw failure;
-        }
-      }
-    },
-    { timeout: 60_000 },
-  ],
-  scenario: [
-    async ({ browser, baseURL, scenarioOwner }, use, info) => {
-      if (info.config.workers !== 1)
-        throw new Error(
-          "The shared scenario stand requires exactly one worker",
-        );
-      const hasCase = (id: string) => info.tags.includes(`@case-${id}`);
-      if (!process.env.HOLOTES_E2E_CONTROL) {
-        if (!hasCase("setup") && !hasCase("auth-prep"))
-          throw new Error(
-            "Functional scenarios require an isolated database controller",
-          );
-        await use(undefined);
-        return;
-      }
-      const concurrent = hasCase("rules-concurrent");
-      const { generation } = scenarioOwner;
-      const start = performance.now();
-      const deadline = start + 57_000;
-      const setupDeadline = start + 60_000;
-      const remaining = (limit = 60_000) => {
-        const timeout = Math.min(
-          limit,
-          Math.floor(setupDeadline - performance.now()),
-        );
-        if (timeout <= 0)
-          throw new Error("Scenario preparation budget exhausted");
-        return timeout;
-      };
-      const prepare = <T>(phase: string, action: () => Promise<T>) =>
-        fixturePhase(scenarioOwner, phase, setupDeadline, async () => {
-          remaining();
-          return action();
-        });
-      const { epoch } = await prepare("begin", () =>
-        control("begin", generation, deadline),
-      );
-      if (
-        typeof epoch !== "number" ||
-        !Number.isSafeInteger(epoch) ||
-        epoch < 0
-      )
-        throw new Error("Invalid scenario controller epoch");
-      scenarioOwner.requested = true;
-      const { handle, barrier, containers } = await fixturePhase(
-        scenarioOwner,
-        "open",
-        deadline,
-        async () => {
-          const opened = await control(
-            concurrent
-              ? "open-rules-concurrent"
-              : hasCase("clear-classified")
-                ? "open-clear-classified"
-                : "open",
-            generation,
-            deadline,
-            epoch,
-          );
-          scenarioOwner.epoch = opened.handle?.epoch;
-          return opened;
-        },
-      ).catch((error: unknown) => {
-        if (error instanceof OpenRejected) scenarioOwner.requested = false;
-        throw error;
-      });
-      if (
-        !handle ||
-        !/^holotes_e2e_[0-9a-f]{12}$/.test(handle.database) ||
-        handle.runId !== process.env.HOLOTES_E2E_PROJECT ||
-        handle.generation !== generation ||
-        handle.epoch !== epoch + 1 ||
-        handle.role !== "holotes_e2e_observer" ||
-        handle.engineId !== process.env.HOLOTES_E2E_ENGINE_ID ||
-        !/^sha256:[a-f0-9]{64}$/.test(handle.image)
-      )
-        throw new Error("Invalid scenario database");
-      if (
-        concurrent !== Boolean(barrier) ||
-        (barrier && (!barrier.directory || !uuidPattern.test(barrier.runId)))
-      )
-        throw new Error("Invalid scenario barrier");
-      if (
-        !containers ||
-        (["server", "db", "web"] as const).some(
-          (service) =>
-            containers[service] !== handle[service] ||
-            !/^[a-f0-9]{64}$/.test(handle[service]),
-        )
-      )
-        throw new Error("Invalid owned scenario containers");
-      if (activeHandle !== undefined)
-        throw new Error("A database is already bound to the scenario fixture");
-      activeHandle = Object.freeze(handle);
-      scenarioOwner.barrier =
-        barrier &&
-        ruleJobBarrier(barrier, async (limit) => {
-          await control("stop-rules-concurrent", generation, limit);
-        });
-      const accounts =
-        hasCase("identity-replaced-session") || hasCase("identity-revoke-stale")
-          ? ["identity-race-old", "identity-race-new"]
-          : hasCase("identity-two-devices") ||
-              hasCase("identity-password-list") ||
-              hasCase("identity-password-stale") ||
-              hasCase("identity-password-current") ||
-              info.tags.some((tag) =>
-                tag.startsWith("@case-identity-rotate-"),
-              ) ||
-              hasCase("identity-revoke-focus") ||
-              hasCase("identity-revoke-current")
-            ? ["identity-sessions"]
-            : hasCase("clear-session-switch-poll")
-              ? ["clear-late-poll"]
-              : [];
-      if (accounts.length) {
-        const context = await prepare("context", () =>
-          browser.newContext({
-            baseURL,
-            ignoreHTTPSErrors: true,
-          }),
-        );
-        try {
-          const page = await prepare("page", () => context.newPage());
-          await prepare("navigation", () =>
-            page.goto("/", { timeout: remaining() }),
-          );
-          await prepare("login", async () => {
-            await page
-              .getByLabel("Логин", { exact: true })
-              .fill("e2e-admin", { timeout: remaining() });
-            await page
-              .getByLabel("Пароль", { exact: true })
-              .fill(process.env.HOLOTES_E2E_PASSWORD!, {
-                timeout: remaining(),
-              });
-            await page
-              .getByRole("button", { name: "Войти", exact: true })
-              .click({ timeout: remaining() });
-            await expect(page.getByRole("navigation")).toBeVisible({
-              timeout: remaining(5000),
-            });
-          });
-          const proof = await prepare("csrf", async () =>
-            (
-              await page.request.get("/api/v1/auth/csrf", {
-                timeout: remaining(30000),
-              })
-            ).json(),
-          );
-          await prepare("users", async () => {
-            for (const login of accounts) {
-              const response = await page.request.post("/api/v1/users", {
-                timeout: remaining(30000),
-                headers: { origin: baseURL!, "x-csrf-token": proof.csrf_token },
-                data: {
-                  login,
-                  role: "administrator",
-                  password: process.env.HOLOTES_E2E_PASSWORD,
-                },
-              });
-              expect(response.status()).toBe(201);
-            }
-          });
-        } finally {
-          await fixturePhase(
-            scenarioOwner,
-            "context-close",
-            setupDeadline,
-            () => context.close(),
-          );
-        }
-      }
-      remaining();
-      scenarioOwner.audit = hasCase("identity-admin");
-      await use(scenarioOwner.barrier);
-    },
-    { auto: true, timeout: 60_000 },
-  ],
+} satisfies Fixtures<
+  { ci9Observation: void },
+  Record<never, never>,
+  PlaywrightTestArgs & PlaywrightTestOptions,
+  PlaywrightWorkerArgs & PlaywrightWorkerOptions
+>;
+
+export const test = base.extend<ScenarioFixtures & { ci9Observation: void }>({
+  ...ci9Fixtures,
+  ...scenarioFixtures(),
 });
 
 export { expect };
