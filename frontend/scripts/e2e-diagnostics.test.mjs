@@ -6,6 +6,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createContext, runInNewContext, Script } from "node:vm";
 import {
+  cp,
   lstat,
   mkdir,
   mkdtemp,
@@ -1113,6 +1114,95 @@ test("C2/C3/C4: workflow runner applies Actions errexit and pipefail semantics",
   );
   assert.equal(failure.code, 1);
   assert.doesNotMatch(failure.stdout, /pipefail disabled/);
+});
+
+test("C2/C3: Linux CI preparation loads the real runner for verify and runtime", async (t) => {
+  if (process.platform !== "linux") {
+    t.skip("Linux image preparation requires Linux preflight");
+    return;
+  }
+  const workflow = await readFile(workflowPath, "utf8");
+  const steps = workflowSteps(workflow);
+  const installs = steps.filter((step) =>
+    step.fields.some(({ key, value }) => key === "run" && value === "npm ci"),
+  );
+  assert.equal(installs.length, 1);
+  assert.equal(workflowField(installs[0], "working-directory"), "frontend");
+  const prepare = steps.findIndex((step) =>
+    step.fields.some(
+      ({ key, value }) =>
+        key === "name" &&
+        value === "Prepare verified Linux test and runtime images",
+    ),
+  );
+  assert.notEqual(prepare, -1);
+
+  const directory = await tempDir(t, "holotes-clean-prepare-");
+  const frontend = join(directory, "frontend");
+  const reports = join(directory, "holotes-public");
+  await mkdir(reports, { mode: 0o700 });
+  for (const path of [
+    "scripts",
+    "pilot",
+    "e2e/rule-worker.ts",
+    "package.json",
+  ]) {
+    await cp(join(root, "frontend", path), join(frontend, path), {
+      recursive: true,
+    });
+  }
+  if (steps.indexOf(installs[0]) < prepare) {
+    // Represent the packages supplied by npm ci without running an install here.
+    const lock = JSON.parse(
+      await readFile(join(root, "frontend", "package-lock.json"), "utf8"),
+    );
+    for (const name of ["@playwright/test", "playwright", "playwright-core"]) {
+      const path = `node_modules/${name}`;
+      const source = join(root, "frontend", path);
+      const installed = JSON.parse(
+        await readFile(join(source, "package.json"), "utf8"),
+      );
+      assert.equal(installed.version, lock.packages[path].version, name);
+      await cp(source, join(frontend, path), { recursive: true });
+    }
+  }
+
+  for (const target of ["verify", "runtime"]) {
+    await t.test(target, async () => {
+      // The isolated PATH and absent executable stop the runner at the Docker check.
+      const result = await run(
+        process.execPath,
+        ["frontend/scripts/e2e.mjs", `--prepare=${target}`],
+        {
+          cwd: directory,
+          env: {
+            GITHUB_ACTIONS: "true",
+            RUNNER_TEMP: directory,
+            PATH: directory,
+            HOLOTES_DOCKER: join(directory, "unavailable-docker"),
+          },
+          timeout: 15_000,
+        },
+      ).catch((error) => error);
+      assert.equal(result.code, 1, `${target}: expected a controlled exit`);
+      const missingPlaywright =
+        result.stderr?.includes("ERR_MODULE_NOT_FOUND") &&
+        result.stderr.includes("Cannot find package '@playwright/test'");
+      const reportPath = join(reports, `${target}.json`);
+      if (missingPlaywright)
+        await assert.rejects(lstat(reportPath), { code: "ENOENT" });
+      assert.ok(
+        !missingPlaywright,
+        `${target}: ERR_MODULE_NOT_FOUND for @playwright/test before preparation`,
+      );
+      const report = validateDiagnostic(
+        JSON.parse(await readFile(reportPath, "utf8")),
+      );
+      assert.equal(report.stage, target);
+      assert.equal(report.status, "failed");
+      assert.equal(report.phase, "engine");
+    });
+  }
 });
 
 test("C2/C3/C4: real workflow wrappers preserve stage and publication contracts", async (t) => {

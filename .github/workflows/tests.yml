@@ -84,6 +84,8 @@ jobs:
           fi
       - run: docker logout
       - run: docker build --target msrv -f backend/Dockerfile .
+      - working-directory: frontend
+        run: npm ci
       - name: Prepare verified Linux test and runtime images
         id: artifacts
         shell: bash
@@ -134,8 +136,6 @@ jobs:
             printf 'compose runner failed exit=%s\n' "$child_code" >&2
             exit "$child_code"
           fi
-      - working-directory: frontend
-        run: npm ci
       - working-directory: frontend
         run: npx --no-install playwright install --with-deps chromium
       - working-directory: frontend
