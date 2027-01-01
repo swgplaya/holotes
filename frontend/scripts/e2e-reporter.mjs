@@ -1,16 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // SPDX-FileCopyrightText: 2026 swgplaya
 
-import {
-  appendFileSync,
-  closeSync,
-  openSync,
-  writeFileSync,
-  writeSync,
-} from "node:fs";
-import { lstat, readFile } from "node:fs/promises";
+import { appendFileSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { isDeepStrictEqual } from "node:util";
 import { execute, launcherEnvironment, stage } from "./e2e-process.mjs";
 import {
   formatDiagnosticSummary,
@@ -23,8 +16,6 @@ import {
   validPrimary,
 } from "./e2e-diagnostics.mjs";
 
-const maxJournalBytes = 1024 * 1024;
-const truncatedLine = '{"event":"truncated"}\n';
 const failedStatuses = ["failed", "timedOut", "interrupted"];
 
 /** @import {TestCase,TestResult,TestStep,FullConfig,Suite,FullResult} from "@playwright/test/reporter" */
@@ -34,8 +25,7 @@ export default class AcceptanceReporter {
   globalErrors = [];
   failureSequence = 0;
   lastStarted = null;
-  sidecar = null;
-  sidecarFd = null;
+  failuresTruncated = false;
   /** @param {TestCase} test @param {TestResult|undefined} result @param {object} event */
   record(test, result, event) {
     const path = process.env.HOLOTES_E2E_X1_EVENTS;
@@ -225,12 +215,6 @@ export default class AcceptanceReporter {
         failure: failure && this.numberFailure(failure, maxEvents),
       };
       (entry.attempts ??= []).push(attempt);
-      this.appendSidecar({
-        event: "end",
-        phase: entry.phase,
-        ...attempt,
-        id: entry.id,
-      });
     }
     if (
       !process.env.HOLOTES_E2E_X1_EVENTS ||
@@ -278,46 +262,13 @@ export default class AcceptanceReporter {
         attempts: [],
       };
     });
-    const path = process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS;
-    if (path) {
-      this.sidecar = path;
-      try {
-        this.sidecarFd = openSync(path, "wx", 0o600);
-      } catch {
-        this.collectionFailed = true;
-        this.sidecar = null;
-      }
-    }
   }
 
-  /** @param {object} event */
-  appendSidecar(event) {
-    if (!this.sidecar || this.sidecarTruncated) return;
-    const line = JSON.stringify(event) + "\n";
-    if (
-      (this.sidecarBytes ?? 0) +
-        Buffer.byteLength(line) +
-        truncatedLine.length >
-      maxJournalBytes
-    ) {
-      this.markSidecarTruncated();
-      return;
-    }
-    try {
-      const written = writeSync(this.sidecarFd, line);
-      this.sidecarBytes = (this.sidecarBytes ?? 0) + written;
-      if (written !== Buffer.byteLength(line)) this.collectionFailed = true;
-    } catch {
-      this.collectionFailed = true;
-    }
-  }
-
-  /** @param {TestCase} test @param {TestResult} result */
-  onTestBegin(test, result) {
+  /** @param {TestCase} test */
+  onTestBegin(test) {
     const entry = this.tests.find((item) => item.test === test);
     if (!entry) return;
     this.lastStarted = entry.id;
-    this.appendSidecar({ event: "start", id: entry.id, retry: result.retry });
   }
 
   /** @param {import('@playwright/test/reporter').TestError} error */
@@ -326,29 +277,14 @@ export default class AcceptanceReporter {
       projectFailure({ global: true, result: error }),
       maxEvents + 1,
     );
-    if (failure) {
-      this.globalErrors.push(failure);
-      this.appendSidecar({ event: "global", failure });
-    }
+    if (failure) this.globalErrors.push(failure);
   }
 
   numberFailure(failure, limit) {
     const sequence = ++this.failureSequence;
     if (sequence <= limit) return { ...failure, sequence };
-    this.markSidecarTruncated();
+    this.failuresTruncated = true;
     return null;
-  }
-
-  markSidecarTruncated() {
-    if (this.sidecarTruncated) return;
-    this.sidecarTruncated = true;
-    if (!this.sidecar) return;
-    try {
-      if (writeSync(this.sidecarFd, truncatedLine) !== truncatedLine.length)
-        this.collectionFailed = true;
-    } catch {
-      this.collectionFailed = true;
-    }
   }
 
   /** @param {FullResult} result */
@@ -364,25 +300,18 @@ export default class AcceptanceReporter {
     }));
     const path = process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
     if (!path) throw new Error("Missing Playwright report path");
-    try {
-      writeFileSync(
-        path,
-        JSON.stringify({
-          status: result.status,
-          tests,
-          globalErrors: this.globalErrors,
-          lastStarted: this.lastStarted,
-          collectionFailed: this.collectionFailed,
-          sidecarTruncated: this.sidecarTruncated === true,
-        }) + "\n",
-        { flag: "wx", mode: 0o600 },
-      );
-    } finally {
-      if (this.sidecarFd !== null) {
-        closeSync(this.sidecarFd);
-        this.sidecarFd = null;
-      }
-    }
+    writeFileSync(
+      path,
+      JSON.stringify({
+        status: result.status,
+        tests,
+        globalErrors: this.globalErrors,
+        lastStarted: this.lastStarted,
+        collectionFailed: this.collectionFailed,
+        failuresTruncated: this.failuresTruncated,
+      }) + "\n",
+      { flag: "wx", mode: 0o600 },
+    );
   }
 }
 
@@ -434,91 +363,6 @@ function validGlobal(failure) {
   );
 }
 
-function matchesJournal(report, journal, incomplete) {
-  return isDeepStrictEqual(
-    incomplete ? report.slice(0, journal.length) : report,
-    journal,
-  );
-}
-
-async function readBrowserJournal(path, expected, phase) {
-  const byId = new Map();
-  const failures = [];
-  const globals = [];
-  let incomplete = false;
-  let truncated = false;
-  let lastStarted = null;
-  function addFailure(failure) {
-    if (failure.sequence !== failures.length + 1) return false;
-    failures.push(failure);
-    return true;
-  }
-  try {
-    const info = await lstat(path);
-    truncated = info.size > maxJournalBytes;
-    if (!info.isFile() || truncated) throw new Error("Invalid browser journal");
-    const lines = (await readFile(path, "utf8")).split("\n");
-    incomplete = lines.pop() !== "";
-    for (const line of lines) {
-      try {
-        const { event, id, phase: eventPhase, ...value } = JSON.parse(line);
-        if (event === "truncated") {
-          truncated = true;
-          break;
-        }
-        if (event === "global") {
-          if (!validGlobal(value.failure) || !addFailure(value.failure))
-            incomplete = true;
-          else globals.push(value.failure);
-          continue;
-        }
-        if (!expected?.includes(id) || !["start", "end"].includes(event)) {
-          incomplete = true;
-          continue;
-        }
-        const state = byId.get(id) ?? { attempts: [], started: false };
-        byId.set(id, state);
-        const retry = state.attempts.length;
-        if (discardInvalidObservation(value.failure, eventPhase))
-          incomplete = true;
-        if (
-          state.unknown ||
-          value.retry !== retry ||
-          retry > 20 ||
-          (event === "start"
-            ? state.started
-            : !state.started ||
-              eventPhase !== phase ||
-              !validAttempt(value, id, retry) ||
-              (value.failure && !addFailure(value.failure)))
-        ) {
-          state.unknown = true;
-          incomplete = true;
-        } else {
-          state.started = event === "start";
-          if (state.started) lastStarted = id;
-          else state.attempts.push(value);
-        }
-      } catch {
-        incomplete = true;
-      }
-    }
-  } catch {
-    incomplete = true;
-  }
-  return {
-    byId,
-    failures,
-    globals,
-    lastStarted,
-    truncated,
-    incomplete:
-      incomplete ||
-      truncated ||
-      [...byId.values()].some((state) => state.started),
-  };
-}
-
 export async function runBrowserPhase(
   discovery,
   phase,
@@ -562,7 +406,6 @@ export async function runBrowserPhase(
     outputDirectory,
     `playwright-${discovery ? "list" : "run"}-${workload}.json`,
   );
-  const eventsPath = `${reportPath}.events.jsonl`;
   const grep = expected?.map((id) => `(?:^|\\s)@case-${id}(?=\\s|$)`).join("|");
   const command = [
     process.platform === "linux" && !discovery
@@ -588,7 +431,6 @@ export async function runBrowserPhase(
         : env),
       ...launcherEnvironment(),
       HOLOTES_E2E_PLAYWRIGHT_REPORT: reportPath,
-      ...(!discovery ? { HOLOTES_E2E_DIAGNOSTICS_EVENTS: eventsPath } : {}),
       ...(x1 && !discovery ? { HOLOTES_E2E_X1_EVENTS: eventFile } : {}),
       ...(extended &&
       !discovery &&
@@ -721,7 +563,7 @@ export async function runBrowserPhase(
         !Array.isArray(report.globalErrors) ||
         (report.collectionFailed !== undefined &&
           typeof report.collectionFailed !== "boolean") ||
-        typeof report.sidecarTruncated !== "boolean" ||
+        typeof report.failuresTruncated !== "boolean" ||
         !["passed", "failed", "timedout", "interrupted", "unknown"].includes(
           report.status,
         ))
@@ -750,7 +592,7 @@ export async function runBrowserPhase(
       ...report.globalErrors,
     ];
     const overflow =
-      report.sidecarTruncated === true && failures.length >= maxEvents;
+      report.failuresTruncated === true && failures.length >= maxEvents;
     const shapeOkay = report.tests.every(
       (test) =>
         typeof test.id === "string" &&
@@ -804,44 +646,18 @@ export async function runBrowserPhase(
   const extraReportCount = expected
     ? actualReportIds.filter((id) => !expected.includes(id)).length
     : 0;
-  const journal = discovery
-    ? null
-    : await readBrowserJournal(eventsPath, expected, phase);
-  if (
-    reportState === "valid" &&
-    journal &&
-    ((!journal.incomplete && report.lastStarted !== journal.lastStarted) ||
-      !matchesJournal(
-        report.globalErrors,
-        journal.globals,
-        journal.incomplete,
-      ) ||
-      !report.tests.every(({ id, attempts }) =>
-        matchesJournal(
-          attempts,
-          journal.byId.get(id)?.attempts ?? [],
-          journal.incomplete,
-        ),
-      ))
-  )
-    reportState = "invalid-schema";
   const reportValid = reportState === "valid";
   if (!reportValid) {
     report = undefined;
-    failures = journal?.failures ?? [];
+    failures = [];
   }
   const byId = new Map(report?.tests.map((test) => [test.id, test.attempts]));
   const results = new Map(
     (expected ?? []).map((id) => {
-      const observed = journal?.byId.get(id);
-      const entries =
-        byId.get(id) ?? (observed?.unknown ? null : observed?.attempts);
+      const entries = byId.get(id);
       const result = entries
         ? {
-            status:
-              !reportValid && observed?.started
-                ? "started"
-                : (entries.at(-1)?.status ?? "not-started"),
+            status: entries.at(-1)?.status ?? "not-started",
             executed: entries.some((a) => a.executed),
           }
         : { status: "unknown", executed: false };
@@ -879,7 +695,7 @@ export async function runBrowserPhase(
       .length,
     unexecuted: expected ? unexecutedIds.length : null,
     unexecutedIds,
-    lastStarted: report?.lastStarted ?? journal?.lastStarted ?? null,
+    lastStarted: report?.lastStarted ?? null,
     extra: reportState === "id-mismatch" ? extraReportCount : 0,
     failures: (report?.tests ?? [])
       .flatMap((test) =>
@@ -938,8 +754,7 @@ export async function runBrowserPhase(
     reportValid &&
     (report.status !== "passed" ||
       report.collectionFailed ||
-      report.sidecarTruncated ||
-      journal?.incomplete);
+      report.failuresTruncated);
   const processFallback = () => ({
     ...fallbackPrimary(),
     kind: processSummary.outcome === "timeout" ? "timeout" : "process",
@@ -958,8 +773,7 @@ export async function runBrowserPhase(
           ? null
           : processFallback()));
   const truncated =
-    report?.sidecarTruncated === true ||
-    journal?.truncated === true ||
+    report?.failuresTruncated === true ||
     (processFirst && failures.length > maxEvents);
   const secondaryStart = processFirst ? 0 : 1;
   diagnostic.playwright = {
@@ -969,11 +783,7 @@ export async function runBrowserPhase(
     primary: primaryFailure,
     secondary: failures.slice(secondaryStart, secondaryStart + maxEvents),
     expected,
-    evidenceComplete:
-      reportValid &&
-      !journal?.incomplete &&
-      !report?.collectionFailed &&
-      !truncated,
+    evidenceComplete: reportValid && !report?.collectionFailed && !truncated,
     truncated,
     evidenceCode:
       reportState !== "valid"
@@ -982,11 +792,9 @@ export async function runBrowserPhase(
           : reportState === "unreadable"
             ? "report-unreadable"
             : "report-invalid"
-        : journal?.incomplete || report.sidecarTruncated
-          ? "sidecar-incomplete"
-          : report?.collectionFailed || truncated
-            ? "diagnostics-incomplete"
-            : null,
+        : report?.collectionFailed || truncated
+          ? "diagnostics-incomplete"
+          : null,
   };
   if (
     !discovery &&

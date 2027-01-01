@@ -17,10 +17,9 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { requiredTestEvents } from "./ci-node-tests.mjs";
 import AcceptanceReporter, { runBrowserPhase } from "./e2e-reporter.mjs";
 import { ci9Fixtures, scenarioFixtures } from "../e2e/scenario.ts";
 import { createScenarioLifecycle } from "./e2e-control.mjs";
@@ -383,17 +382,12 @@ test("CI9 R3 observation phase matches failure ID", () => {
   assert.deepEqual(accepted, []);
 });
 
-function journalLines(...events) {
-  return events.map((event) => JSON.stringify(event) + "\n").join("");
-}
-
 async function exerciseRunnerBrowser({
   report,
   discovery = true,
   phase = "functional",
   expected,
   outcome = "passed",
-  sidecar = null,
   savePublic = false,
   runProcess,
 }) {
@@ -411,8 +405,6 @@ async function exerciseRunnerBrowser({
         options.env.HOLOTES_E2E_PLAYWRIGHT_REPORT,
         JSON.stringify(report),
       );
-    if (sidecar !== null)
-      await writeFile(options.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS, sidecar);
     return {
       outcome,
       code: outcome === "passed" ? 0 : outcome === "timeout" ? null : 101,
@@ -760,27 +752,6 @@ test("C2/C3/C4: Linux workflow binds the executable and fails on upload errors",
   assert.match(workflow, /^permissions:\n  contents: read\n$/m);
   const job = workflow.slice(workflow.indexOf("\n  linux-integration:\n"));
   const command = "node frontend/scripts/ci-integration.mjs ";
-  assert.deepEqual(
-    [...job.matchAll(/^      (?:- |  )run: (.+)$/gm)].map((match) => match[1]),
-    [
-      command + "init",
-      "docker logout",
-      "docker build --target msrv -f backend/Dockerfile .",
-      "npm ci",
-      "npm run test:required -- tls",
-      "npm run test:required -- powershell-cli",
-      command + "prepare",
-      command + "postgres",
-      command + "compose",
-      "npx --no-install playwright install --with-deps chromium",
-      command + "browser",
-      command + "finalize",
-    ],
-  );
-  assert.match(
-    job,
-    /^      - working-directory: frontend\n        run: npm ci$/m,
-  );
   const output = (name) => "$" + "{{ steps.artifacts.outputs." + name + " }}";
   for (const lines of [
     ["id: artifacts", "run: " + command + "prepare"],
@@ -812,7 +783,7 @@ test("C2/C3/C4: Linux workflow binds the executable and fails on upload errors",
   );
   assert.match(upload, /^        uses: actions\/upload-artifact@v7$/m);
   assert.match(upload, /^          if-no-files-found: error$/m);
-  assert.doesNotMatch(job, /continue-on-error|^        run: \|/m);
+  assert.doesNotMatch(job, /continue-on-error/);
   assert.deepEqual(
     [...upload.matchAll(/^            (.+)$/gm)].map((match) => match[1]),
     ["verify", "runtime", "compose", "e2e"].map(
@@ -1108,57 +1079,6 @@ test("Required CI runs the two bulk and two time-zone profiles once and stops on
   }
 });
 
-test("F1: frontend CI keeps the new diagnostic contract suite in the frontend job", async () => {
-  const workflow = await readFile(workflowPath, "utf8");
-  const frontend = workflow.slice(
-    workflow.indexOf("  frontend:"),
-    workflow.indexOf("  linux-integration:"),
-  );
-  assert.match(frontend, /npm ci[\s\S]*npm run test:required -- contracts/);
-});
-
-test("Required Node tests reject changes to the execution inventory", async () => {
-  const expected = { "fixture.test.mjs": ["first", "second"] };
-  const file = resolve("fixture.test.mjs");
-  const event = (type, name, extra) => ({
-    type,
-    data: { file, name, ...extra },
-  });
-  const runCase = (name, extra) => [
-    event("test:enqueue", name),
-    event("test:dequeue", name),
-    event("test:pass", name, extra),
-  ];
-  const exit = {
-    type: "test:summary",
-    data: { success: true, counts: { passed: 2 } },
-  };
-  const first = runCase("first");
-  const second = runCase("second");
-  const valid = [...first, ...second, exit];
-  const collect = (events) =>
-    Array.fromAsync(requiredTestEvents(events, expected));
-  assert.deepEqual(await collect(valid), valid);
-
-  for (const [events, reason] of [
-    [
-      [event("test:pass", file, { nesting: 0 }), exit],
-      /Missing test:enqueue: .*first/,
-    ],
-    [[...first, exit], /Missing test:enqueue: .*second/],
-    [[...first, ...runCase("foreign"), exit], /Unexpected test ID/],
-    [[...first, ...second, ...first, exit], /Duplicated/],
-    [[...first, ...second, ...runCase("foreign"), exit], /Unexpected test ID/],
-    [[...first, ...runCase("second", { skip: true }), exit], /Skipped/],
-    [[...first, ...runCase("second", { todo: true }), exit], /todo test/],
-    [[...first, second[0], exit], /Missing test:dequeue/],
-    [[...first, ...second.slice(0, 2), exit], /Missing test:pass/],
-    [[...first, ...second], /Missing or repeated Node test summary/],
-  ]) {
-    await assert.rejects(collect(events), reason);
-  }
-});
-
 test("C4/A6: validator rejects unknown keys, types, paths, IDs and status contradictions", () => {
   const accepted = projectDiagnostic(diagnostic());
   assert.equal(validateDiagnostic(accepted), accepted);
@@ -1339,8 +1259,6 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
   process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
   const testCase = { tags: ["@case-auth-prep", "@phase-auth-prep"] };
   const reporter = new AcceptanceReporter();
-  const events = [];
-  reporter.appendSidecar = (event) => events.push(event);
   reporter.onBegin({}, { allTests: () => [testCase] });
   const observation = {
     schema: 1,
@@ -1375,7 +1293,6 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
     phase: "auth-prep",
     expected: ["auth-prep"],
     outcome: "failed",
-    sidecar: journalLines(...events),
   });
   assert.equal(
     JSON.stringify(delivered.diagnostic.playwright.primary.observation),
@@ -1491,38 +1408,15 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
   const fallbackReport = structuredClone(report);
   fallbackReport.tests[0].phase = "unknown";
   fallbackReport.tests[0].attempts = {};
-  const fallbackEvent = {
-    event: "end",
-    id: "auth-prep",
-    phase: "auth-prep",
-    ...report.tests[0].attempts[0],
-    failure: {
-      ...firstFailure,
-      kind: "assertion",
-      matcher: "toBeVisible",
-    },
-  };
   const fallback = await exerciseRunnerBrowser({
     report: fallbackReport,
     discovery: false,
     phase: "auth-prep",
     expected: ["auth-prep"],
     outcome: "failed",
-    sidecar: journalLines(
-      { event: "start", id: "auth-prep", retry: 0 },
-      fallbackEvent,
-    ),
   });
-  assert.ok(
-    fallback.diagnostic.playwright.primary,
-    JSON.stringify(fallback.diagnostic.playwright),
-  );
-  assert.equal(fallback.diagnostic.playwright.primary.id, "auth-prep");
-  assert.equal(fallback.diagnostic.playwright.primary.sequence, 1);
-  assert.equal(
-    JSON.stringify(fallback.diagnostic.playwright.primary.observation),
-    JSON.stringify(observation),
-  );
+  assert.ok(fallback.error);
+  assert.equal(fallback.diagnostic.playwright.evidenceComplete, false);
   assert.equal(fallback.diagnostic.playwright.report.state, "invalid-schema");
 
   const final = projectDiagnostic({
@@ -1577,10 +1471,8 @@ test("CI9: observation is bounded, reporter-projected, runner-validated, and fin
 test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure ordering", async (t) => {
   const directory = await tempDir(t);
   const reportPath = join(directory, "report.json");
-  const eventPath = join(directory, "events.jsonl");
   const prior = {
     HOLOTES_E2E_PLAYWRIGHT_REPORT: process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT,
-    HOLOTES_E2E_DIAGNOSTICS_EVENTS: process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS,
     HOLOTES_E2E_X1_EVENTS: process.env.HOLOTES_E2E_X1_EVENTS,
   };
   t.after(() => {
@@ -1590,7 +1482,6 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     }
   });
   process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
-  process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS = eventPath;
   delete process.env.HOLOTES_E2E_X1_EVENTS;
   const testCase = {
     tags: [`@case-${id}`, "@phase-functional"],
@@ -1659,31 +1550,7 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
       [secondId, 3],
     ],
   );
-  const sidecar = await readFile(eventPath, "utf8");
-  const events = sidecar.trim().split("\n").map(JSON.parse);
-  assert.deepEqual(
-    events.map((event) => event.event),
-    ["start", "end", "global", "start", "end", "start", "end"],
-  );
-  assert.deepEqual(
-    events
-      .filter((event) => event.event !== "global")
-      .map((event) => event.retry),
-    [0, 0, 0, 0, 1, 1],
-  );
-  assert.deepEqual(events[1].failure, report.tests[0].attempts[0].failure);
-  assert.deepEqual(events[2].failure, report.globalErrors[0]);
-  assert.deepEqual(events[6], {
-    event: "end",
-    id,
-    phase: "functional",
-    retry: 1,
-    status: "passed",
-    executed: true,
-    durationMs: 4,
-    failure: null,
-  });
-  const options = { discovery: false, expected: [id, secondId], sidecar };
+  const options = { discovery: false, expected: [id, secondId] };
   const normal = await exerciseRunnerBrowser({
     ...options,
     report,
@@ -1716,101 +1583,33 @@ test("A1/A3/A4/A5: reporter callbacks preserve retries, globals and failure orde
     outcome: "timeout",
   });
   assert.equal(crashed.diagnostic.playwright.primary.kind, "timeout");
-  assert.deepEqual(crashed.diagnostic.playwright.secondary, [
-    first,
-    ...secondary,
-  ]);
-  assert.deepEqual(crashed.diagnostic.results, normal.diagnostic.results);
+  assert.ok(crashed.error);
+  assert.deepEqual(crashed.diagnostic.playwright.secondary, []);
+  assert.equal(crashed.diagnostic.playwright.report.unknown, 2);
   assert.equal(crashed.diagnostic.playwright.evidenceComplete, false);
-
-  const conflicting = structuredClone(report);
-  conflicting.tests[0].attempts[1].durationMs++;
-  const mismatch = await exerciseRunnerBrowser({
-    ...options,
-    report: conflicting,
-  });
-  assert.match(mismatch.error.message, /report invalid-schema/);
-  assert.deepEqual(mismatch.diagnostic.playwright.primary, first);
-  assert.equal(mismatch.diagnostic.playwright.evidenceComplete, false);
 
   const duplicate = structuredClone(report);
   duplicate.tests[1].attempts[0].failure.sequence = 2;
   const repeated = await exerciseRunnerBrowser({
     ...options,
     report: duplicate,
-    sidecar: null,
   });
   assert.match(repeated.error.message, /report invalid-schema/);
   assert.equal(repeated.diagnostic.playwright.report.unknown, 2);
-
-  const repeatedJournal = await exerciseRunnerBrowser({
-    ...options,
-    sidecar: journalLines(...events.slice(0, 5), events[4], ...events.slice(5)),
-  });
-  assert.equal(repeatedJournal.diagnostic.results[secondId].status, "unknown");
-  assert.deepEqual(repeatedJournal.diagnostic.playwright.secondary, secondary);
-  assert.equal(repeatedJournal.diagnostic.playwright.evidenceComplete, false);
 });
 
-test("A6: reporter sidecar stays within 1 MiB and marks truncation", async (t) => {
+test("A6: excess failures retain a bounded prefix in the report", async (t) => {
   const directory = await tempDir(t);
   const reportPath = join(directory, "report.json");
-  const eventPath = join(directory, "events.jsonl");
-  const prior = {
-    HOLOTES_E2E_PLAYWRIGHT_REPORT: process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT,
-    HOLOTES_E2E_DIAGNOSTICS_EVENTS: process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS,
-  };
-  t.after(() => {
-    for (const [key, value] of Object.entries(prior)) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  });
-  process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
-  process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS = eventPath;
-  const reporter = new AcceptanceReporter();
-  reporter.onBegin({}, { allTests: () => [] });
-  for (let index = 0; index < 1100; index++)
-    reporter.appendSidecar({ event: "fixture", payload: "x".repeat(1000) });
-  reporter.onEnd({ status: "passed" });
-  const bytes = await readFile(eventPath);
-  assert.ok(bytes.byteLength <= 1024 * 1024);
-  assert.equal(
-    bytes.toString("utf8").trimEnd().split("\n").at(-1),
-    '{"event":"truncated"}',
-  );
-  assert.equal(
-    JSON.parse(await readFile(reportPath, "utf8")).sidecarTruncated,
-    true,
-  );
-  const oversized = await exerciseRunnerBrowser({
-    discovery: false,
-    expected: [id],
-    sidecar: "x".repeat(1024 * 1024 + 1),
-  });
-  assert.equal(oversized.diagnostic.results[id].status, "unknown");
-  assert.equal(oversized.diagnostic.playwright.truncated, true);
-  assert.equal(oversized.diagnostic.playwright.evidenceComplete, false);
-});
-
-test("A6: excess failures retain a bounded prefix in the report and journal", async (t) => {
-  const directory = await tempDir(t);
-  const reportPath = join(directory, "report.json");
-  const eventPath = join(directory, "events.jsonl");
   const reporter = new AcceptanceReporter();
   const testCase = { tags: [`@case-${id}`, "@phase-functional"] };
   const priorReport = process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
-  const priorEvents = process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS;
   t.after(() => {
     if (priorReport === undefined)
       delete process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT;
     else process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = priorReport;
-    if (priorEvents === undefined)
-      delete process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS;
-    else process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS = priorEvents;
   });
   process.env.HOLOTES_E2E_PLAYWRIGHT_REPORT = reportPath;
-  process.env.HOLOTES_E2E_DIAGNOSTICS_EVENTS = eventPath;
   reporter.onBegin({}, { allTests: () => [testCase] });
   reporter.onTestBegin(testCase, { retry: 0 });
   for (let index = 0; index < 32; index++)
@@ -1827,8 +1626,7 @@ test("A6: excess failures retain a bounded prefix in the report and journal", as
   reporter.onEnd({ status: "failed" });
 
   const report = JSON.parse(await readFile(reportPath, "utf8"));
-  const sidecar = await readFile(eventPath, "utf8");
-  const options = { discovery: false, expected: [id], sidecar };
+  const options = { discovery: false, expected: [id] };
   const normal = await exerciseRunnerBrowser({ ...options, report });
   assert.equal(normal.diagnostic.playwright.report.state, "valid");
   assert.equal(normal.diagnostic.playwright.report.failed, 1);
@@ -1836,19 +1634,6 @@ test("A6: excess failures retain a bounded prefix in the report and journal", as
   assert.equal(normal.diagnostic.playwright.secondary.at(-1).sequence, 32);
   assert.equal(normal.diagnostic.playwright.evidenceComplete, false);
   assert.equal(normal.diagnostic.playwright.truncated, true);
-
-  const recovery = await exerciseRunnerBrowser(options);
-  assert.equal(recovery.diagnostic.results[id].status, "started");
-  assert.equal(recovery.diagnostic.playwright.truncated, true);
-  assert.equal(recovery.diagnostic.playwright.evidenceComplete, false);
-  assert.deepEqual(
-    recovery.diagnostic.playwright.primary,
-    normal.diagnostic.playwright.primary,
-  );
-  assert.deepEqual(
-    recovery.diagnostic.playwright.secondary,
-    normal.diagnostic.playwright.secondary,
-  );
 });
 
 test("A3: reporter discovery and run contracts pass through the real runner validator", async (t) => {
@@ -1934,12 +1719,6 @@ test("A3: reporter discovery and run contracts pass through the real runner vali
     report: executedReport,
     discovery: false,
     expected: [id, secondId],
-    sidecar: journalLines(
-      ...executedReport.tests.flatMap((item) => [
-        { event: "start", id: item.id, retry: 0 },
-        { event: "end", id: item.id, phase: item.phase, ...item.attempts[0] },
-      ]),
-    ),
   });
   assert.equal(executed.error, undefined);
   assert.equal(executed.diagnostic.results[id].executed, true);
@@ -2795,44 +2574,24 @@ test("Runner evidence D1: successful stop command cannot hide an abnormal exit",
   assert.equal(record.graceful, false);
 });
 
-test("Runner evidence D2: loss of primary report preserves completed and unfinished attempts", async () => {
-  const reporter = new AcceptanceReporter();
-  const events = [];
-  reporter.appendSidecar = (event) => events.push(event);
+test("Runner evidence D2: invalid report cannot establish execution", async () => {
   const expected = ["identity-two-devices", "identity-revoke-focus"];
-  reporter.tests = expected.map((id) => ({
-    id,
-    phase: "functional",
-    test: {},
-  }));
-  const result = {
-    workerIndex: 0,
-    retry: 0,
-    status: "passed",
-    duration: 12,
-    steps: [],
-    errors: [],
-  };
-  reporter.onTestBegin(reporter.tests[0].test, result);
-  reporter.onTestEnd(reporter.tests[0].test, result);
-  reporter.onTestBegin(reporter.tests[1].test, result);
   const { diagnostic, error } = await exerciseRunnerBrowser({
     discovery: false,
     expected,
     report: null,
-    sidecar: events.map((event) => JSON.stringify(event) + "\n").join(""),
   });
   assert.match(error.message, /report invalid-schema/);
   assert.deepEqual(
     expected.map((id) => diagnostic.results[id]?.status),
-    ["passed", "started"],
+    ["unknown", "unknown"],
   );
-  assert.equal(diagnostic.playwright.report.passed, 1);
+  assert.equal(diagnostic.playwright.report.passed, 0);
   assert.equal(diagnostic.playwright.report.unexecuted, 0);
 });
 
 test(
-  "Runner evidence D2: SIGKILL before the reporter finalizes retains the committed journal prefix",
+  "Runner evidence D2: SIGKILL before the reporter finalizes never passes or infers execution",
   {
     skip: process.platform === "win32",
   },
@@ -2871,25 +2630,20 @@ test(
     assert.equal(playwright.report.state, "missing");
     assert.deepEqual(
       expected.map((id) => results[id].status),
-      ["failed", "started", "unknown"],
+      ["unknown", "unknown", "unknown"],
     );
     assert.equal(playwright.primary.kind, "process");
-    assert.deepEqual(
-      playwright.secondary.map(({ id, sequence }) => [id, sequence]),
-      [[expected[0], 1]],
-    );
+    assert.deepEqual(playwright.secondary, []);
     assert.equal(playwright.evidenceComplete, false);
   },
 );
 
 test("Runner evidence D2: import requires a matching, intact attempt", async (t) => {
   const id = "case-one";
-  const start = { event: "start", id, retry: 0 };
   const options = {
     discovery: false,
     phase: "import",
     expected: [id],
-    sidecar: journalLines(start),
   };
   const item = {
     id,
@@ -2910,36 +2664,22 @@ test("Runner evidence D2: import requires a matching, intact attempt", async (t)
     globalErrors: [],
     lastStarted: id,
     collectionFailed: false,
-    sidecarTruncated: false,
+    failuresTruncated: false,
   };
-  const end = { event: "end", id, phase: "import", ...item.attempts[0] };
   const valid = await exerciseRunnerBrowser({
     ...options,
     report,
-    sidecar: journalLines(start, end),
   });
   assert.ifError(valid.error);
   assert.equal(valid.diagnostic.results[id].status, "passed");
 
-  const tornJournal = journalLines(start) + JSON.stringify(end);
-  const torn = await exerciseRunnerBrowser({
-    ...options,
-    report,
-    sidecar: tornJournal,
-  });
-  assert.ok(torn.error);
-  assert.equal(torn.diagnostic.playwright.evidenceComplete, false);
-  assert.equal(torn.diagnostic.playwright.evidenceCode, "sidecar-incomplete");
-  const recoveredTorn = await exerciseRunnerBrowser({
-    ...options,
-    sidecar: tornJournal,
-  });
-  assert.equal(recoveredTorn.diagnostic.results[id].status, "started");
-  assert.equal(recoveredTorn.diagnostic.playwright.report.passed, 0);
-  assert.equal(recoveredTorn.diagnostic.playwright.evidenceComplete, false);
-
   for (const [name, entry] of [
     ["wrong phase", { ...item, phase: "functional" }],
+    [
+      "not executed",
+      { ...item, attempts: [{ ...item.attempts[0], executed: false }] },
+    ],
+    ["empty attempt list", { ...item, attempts: [] }],
     ["null test", null],
     ["null attempt", { ...item, attempts: [null] }],
   ]) {
@@ -2950,7 +2690,7 @@ test("Runner evidence D2: import requires a matching, intact attempt", async (t)
       });
       assert.match(error?.message ?? "PASS", /report invalid-schema/);
       assert.equal(diagnostic.playwright.evidenceComplete, false);
-      assert.equal(diagnostic.results[id].status, "started");
+      assert.equal(diagnostic.results[id].status, "unknown");
     });
   }
 });
@@ -2963,21 +2703,20 @@ test("Runner evidence D4: workload phase and counts survive public save", async 
         phase,
         expected: ["case-one", "case-two"],
         report: null,
-        sidecar: '{"event":"start","id":"case-one","retry":0}\n',
         savePublic: true,
       });
       assert.match(error.message, /report invalid-schema/);
       assert.equal(diagnostic.currentPhase, phase);
       assert.equal(diagnostic.playwright.phase, phase);
-      assert.equal(diagnostic.playwright.report.started, 1);
-      assert.equal(diagnostic.playwright.report.unknown, 1);
+      assert.equal(diagnostic.playwright.report.started, 0);
+      assert.equal(diagnostic.playwright.report.unknown, 2);
       assert.deepEqual(
         {
           phase: saved.phase,
           started: saved.report.started,
           unknown: saved.report.unknown,
         },
-        { phase, started: 1, unknown: 1 },
+        { phase, started: 0, unknown: 2 },
       );
     });
   }

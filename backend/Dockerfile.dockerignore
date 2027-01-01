@@ -119,7 +119,6 @@
 !frontend/public/fonts/InterVariable.woff2
 !frontend/public/fonts/LICENSE.txt
 !frontend/scripts/ci-integration.mjs
-!frontend/scripts/ci-node-tests.mjs
 !frontend/scripts/corresponding-source.mjs
 !frontend/scripts/corresponding-source.test.mjs
 !frontend/scripts/e2e-artifacts.mjs

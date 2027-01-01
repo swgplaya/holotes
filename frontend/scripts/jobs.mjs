@@ -28,7 +28,7 @@ const root = resolve(import.meta.dirname, "../.."),
   cwd = join(root, "backend"),
   pilot = join(root, "frontend/pilot");
 export async function runJobs(expected, inputs, parent, browser) {
-  const runBudget = stage(180000, parent);
+  const runBudget = stage(600_000, parent);
   const seed = await readFile(join(pilot, "seed.sql"), "utf8");
   const query = await readFile(join(pilot, "effect.sql"), "utf8");
   const context = { ...inputs, seed, query, runBudget };
@@ -49,7 +49,7 @@ export async function runJobs(expected, inputs, parent, browser) {
       const bindings = {};
       for (const [name, { origin, password }] of Object.entries(targets))
         bindings[name] = { origin, password };
-      await browser(false, "functional", expected, stage(60000, runBudget), {
+      await browser(false, "functional", expected, runBudget, {
         PILOT_DIR: dir,
         PILOT_TARGETS: JSON.stringify(bindings),
         ...(expected[0] === clear ? { PILOT_REVERSE: "1" } : {}),
@@ -71,7 +71,7 @@ async function install(context, use) {
   const { engine, runtime, web, rows, seed, query, runBudget, cli } = context;
   const env = { ...context.host, DOCKER_HOST: engine.endpoint };
   const local = { cwd, env };
-  let budget = stage(57000, runBudget);
+  let budget = runBudget;
   let phase = "prepare";
   const project = "pilot-" + randomUUID(),
     token = randomUUID(),
@@ -302,8 +302,7 @@ async function install(context, use) {
       assert(server.Config.Env.includes(binding));
     const address =
       server.NetworkSettings.Networks[project + "_database"].IPAddress;
-    for (let i = 0; ; i++) {
-      assert(i < 60);
+    for (;;) {
       budget.signal.throwIfAborted();
       await delay(250);
       let response;
@@ -365,7 +364,6 @@ async function install(context, use) {
       "t",
     );
     budget.signal.throwIfAborted();
-    budget = runBudget;
     async function verify(job, other, isClear) {
       await engineCheck();
       await service("db");

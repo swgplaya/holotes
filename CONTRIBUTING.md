@@ -66,7 +66,7 @@ Run the complete browser suite, `test:contracts`, `test:c2:*` commands and rule-
 | Windows | On demand. The `INFRA.5 pinned Windows launcher` case in `test:c2:contract` and the native PowerShell PostgreSQL profile require Windows and the Holotes profile. |
 | `bulk_comparison` and release | On demand. `bulk_comparison` requires one release sample per fresh disposable database and explicit comparison parameters. Release acceptance has its own procedure. |
 
-Run a required Node group with `npm run test:required -- <group>` from `frontend/`. Run `npm run locales` first for the standalone `unit` group. Each required case must be selected, started and passed exactly once. When changing the mandatory cases, update the exact test titles in `frontend/scripts/ci-node-tests.mjs`.
+From `frontend/`, run `npm test` (includes locale generation), `npm run test:source`, `npm run test:contracts` and `npm run test:financial`. CI reuses the locales from the build with `npm run test:unit`. Check the TAP results for actual execution of all three import financial checks, the loopback TLS case and both CLI guards. Empty selections, skips and TODOs do not satisfy required coverage. Run the CLI guards with `node --test --test-name-pattern='^(D2-R04|C2-R22-01) ' scripts/e2e-c2-powershell.integration.test.mjs` on Linux.
 
 Run the launch checks from `frontend/`:
 

@@ -940,8 +940,6 @@ export function validateDiagnostic(value) {
       ![
         "diagnostics-write-failed",
         "diagnostics-incomplete",
-        "sidecar-truncated",
-        "sidecar-incomplete",
         "report-invalid",
         "report-missing",
         "report-unreadable",

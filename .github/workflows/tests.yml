@@ -54,10 +54,23 @@ jobs:
       - run: npm run build
       - run: npm run lint
       - run: npm run format:check
-      - name: Frontend unit tests with generated locales
-        run: npm run test:required -- unit
-      - run: npm run test:required -- source
-      - run: npm run test:required -- contracts
+      - name: Node tests with generated locales
+        shell: bash
+        run: |
+          for suite in unit source contracts; do
+            npm run "test:$suite" | tee "$RUNNER_TEMP/$suite.tap"
+            # Node can report a passing file wrapper without running any cases.
+            if grep -Eq '^ok [0-9]+ - .*\.test\.(ts|mjs)$' "$RUNNER_TEMP/$suite.tap"; then exit 1; fi
+            grep -Eq '^# pass [1-9][0-9]*$' "$RUNNER_TEMP/$suite.tap"
+            grep -Fxq '# skipped 0' "$RUNNER_TEMP/$suite.tap"
+            grep -Fxq '# todo 0' "$RUNNER_TEMP/$suite.tap"
+          done
+      - name: Import financial invariants
+        shell: bash
+        run: |
+          npm run test:financial | tee "$RUNNER_TEMP/financial.tap"
+          grep -Fxq '# tests 3' "$RUNNER_TEMP/financial.tap"
+          grep -Fxq '# pass 3' "$RUNNER_TEMP/financial.tap"
 
   linux-integration:
     runs-on: ubuntu-latest
@@ -74,10 +87,23 @@ jobs:
       - run: docker build --target msrv -f backend/Dockerfile .
       - working-directory: frontend
         run: npm ci
-      - working-directory: frontend
-        run: npm run test:required -- tls
-      - working-directory: frontend
-        run: npm run test:required -- powershell-cli
+      - name: Loopback TLS
+        working-directory: frontend
+        shell: bash
+        run: |
+          node --test --test-reporter=tap scripts/e2e-c2-tls.integration.test.mjs | tee "$RUNNER_TEMP/tls.tap"
+          grep -Fxq '# tests 1' "$RUNNER_TEMP/tls.tap"
+          grep -Eq '^ok 1 - C2-R25-01 ' "$RUNNER_TEMP/tls.tap"
+          grep -Fxq '# pass 1' "$RUNNER_TEMP/tls.tap"
+      - name: PowerShell migration and CLI guards
+        working-directory: frontend
+        shell: bash
+        run: |
+          node --test --test-reporter=tap --test-name-pattern='^(D2-R04|C2-R22-01) ' scripts/e2e-c2-powershell.integration.test.mjs | tee "$RUNNER_TEMP/powershell.tap"
+          grep -Fxq '# tests 2' "$RUNNER_TEMP/powershell.tap"
+          grep -Eq '^ok [12] - D2-R04 ' "$RUNNER_TEMP/powershell.tap"
+          grep -Eq '^ok [12] - C2-R22-01 ' "$RUNNER_TEMP/powershell.tap"
+          grep -Fxq '# pass 2' "$RUNNER_TEMP/powershell.tap"
       - name: Prepare verified Linux test and runtime images
         id: artifacts
         run: node frontend/scripts/ci-integration.mjs prepare
