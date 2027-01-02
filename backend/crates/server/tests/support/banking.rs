@@ -58,7 +58,7 @@ async fn request_with_content_length(
     actor: &str,
     path: &str,
     payload: Vec<u8>,
-) -> StatusCode {
+) -> axum::response::Response {
     let (_, csrf) = proof(router, actor).await;
     let length = payload.len();
     let request = Request::builder()
@@ -71,7 +71,19 @@ async fn request_with_content_length(
         .header("content-length", length)
         .body(Body::from(payload))
         .unwrap();
-    router.clone().oneshot(request).await.unwrap().status()
+    router.clone().oneshot(request).await.unwrap()
+}
+
+async fn rule_import_state(db: &Pool) -> (Vec<Uuid>, Vec<Value>, i64, i64) {
+    sqlx::query_as(
+        "SELECT ARRAY(SELECT id FROM holotes.rule_config_previews ORDER BY id),
+                ARRAY(SELECT to_jsonb(r) FROM holotes.classification_rules r ORDER BY id),
+                (SELECT count(*) FROM holotes.audit_events WHERE action='rules_imported'),
+                (SELECT count(*) FROM holotes.command_receipts WHERE operation='import_rules')",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
 }
 
 async fn preview(router: &Router, actor: &str, data: &[u8]) -> Value {
@@ -2762,63 +2774,58 @@ pub(super) async fn exercise(router: &Router, admin: &str, migration: &Pool, run
     let exported = get(router, "/rules/config", &editor).await;
     assert_eq!(exported.status, 200);
     assert_eq!(exported.body["schema_version"], 2);
-    let mut boundary = serde_json::to_vec(&exported.body).unwrap();
+    let bytes = serde_json::to_vec(&exported.body).unwrap();
+    let mut boundary = bytes.clone();
     boundary.resize(1_048_576, b' ');
-    assert_eq!(
-        request(
-            router,
-            &editor,
-            "POST",
-            "/rules/config/previews",
-            None,
-            boundary.clone()
+    let path = "/rules/config/previews";
+    let original_sha = holotes_application::banking::sha256(&boundary);
+    let (status, without_length) =
+        request(router, &editor, "POST", path, None, boundary.clone()).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let response = request_with_content_length(router, &editor, path, boundary.clone()).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = to_bytes(response.into_body(), 65536).await.unwrap();
+    let with_length: Value = serde_json::from_slice(&body).unwrap();
+    assert_ne!(without_length["id"], with_length["id"]);
+    for preview in [without_length, with_length] {
+        let id = Uuid::parse_str(preview["id"].as_str().unwrap()).unwrap();
+        assert_eq!(preview["sha256"], original_sha);
+        let stored: (Uuid, String) = sqlx::query_as(
+            "SELECT actor_id, original_sha FROM holotes.rule_config_previews WHERE id=$1",
         )
+        .bind(id)
+        .fetch_one(migration)
         .await
-        .0,
-        StatusCode::CREATED
-    );
+        .unwrap();
+        assert_eq!(
+            stored,
+            (Uuid::parse_str(&editor_id).unwrap(), original_sha.clone())
+        );
+    }
+
+    let before_rejections = rule_import_state(migration).await;
     boundary.push(b' ');
-    let preview_count_before_rejections: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM holotes.rule_config_previews")
-            .fetch_one(migration)
-            .await
-            .unwrap();
     assert_eq!(
-        request(
-            router,
-            &editor,
-            "POST",
-            "/rules/config/previews",
-            None,
-            boundary.clone()
-        )
-        .await
-        .0,
+        request(router, &editor, "POST", path, None, boundary.clone())
+            .await
+            .0,
         StatusCode::PAYLOAD_TOO_LARGE
     );
-    let preview_count_after_missing_length: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM holotes.rule_config_previews")
-            .fetch_one(migration)
+    assert_eq!(rule_import_state(migration).await, before_rejections);
+    assert_eq!(
+        request_with_content_length(router, &editor, path, boundary)
             .await
-            .unwrap();
-    assert_eq!(
-        preview_count_after_missing_length,
-        preview_count_before_rejections
-    );
-    assert_eq!(
-        request_with_content_length(router, &editor, "/rules/config/previews", boundary.clone(),)
-            .await,
+            .status(),
         StatusCode::PAYLOAD_TOO_LARGE
     );
-    let preview_count_after_rejections: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM holotes.rule_config_previews")
-            .fetch_one(migration)
-            .await
-            .unwrap();
+    assert_eq!(rule_import_state(migration).await, before_rejections);
     assert_eq!(
-        preview_count_after_rejections,
-        preview_count_before_rejections
+        request(router, &viewer, "POST", path, None, bytes.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
     );
+    assert_eq!(rule_import_state(migration).await, before_rejections);
     let (_, csrf) = proof(router, &editor).await;
     let failing_stream = futures_util::stream::once(async {
         Err::<axum::body::Bytes, _>(std::io::Error::other("synthetic body read failure"))
@@ -2837,15 +2844,7 @@ pub(super) async fn exercise(router: &Router, admin: &str, migration: &Pool, run
     let response_body = to_bytes(response.into_body(), 65536).await.unwrap();
     let response_json: Value = serde_json::from_slice(&response_body).unwrap();
     assert_eq!(response_json["code"], "invalid_input");
-    let preview_count_after_read_failure: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM holotes.rule_config_previews")
-            .fetch_one(migration)
-            .await
-            .unwrap();
-    assert_eq!(
-        preview_count_after_read_failure,
-        preview_count_after_rejections
-    );
+    assert_eq!(rule_import_state(migration).await, before_rejections);
     let _limited_id = create(router, admin, "rules-preview-limit", "editor").await;
     let limited_editor = sign_in(router, "rules-preview-limit", PASSWORD)
         .await
@@ -2880,7 +2879,6 @@ pub(super) async fn exercise(router: &Router, admin: &str, migration: &Pool, run
         429
     );
     assert_eq!(get(router, "/rules/config", &viewer).await.status, 403);
-    let bytes = serde_json::to_vec(&exported.body).unwrap();
     let preview_rules = request(
         router,
         &editor,
@@ -3708,7 +3706,7 @@ pub(super) async fn exercise(router: &Router, admin: &str, migration: &Pool, run
         403
     );
     let replace_key = Uuid::new_v4();
-    let before_failed_replace = get(router, "/rules/config", admin).await.body["rules"].clone();
+    let before_failed_replace = rule_import_state(migration).await;
     sqlx::query("ALTER TABLE holotes.audit_events ADD CONSTRAINT fixture_reject_rules_import CHECK (action<>'rules_imported') NOT VALID")
         .execute(migration).await.unwrap();
     assert_eq!(
@@ -3724,13 +3722,7 @@ pub(super) async fn exercise(router: &Router, admin: &str, migration: &Pool, run
         .0,
         503
     );
-    assert_eq!(
-        get(router, "/rules/config", admin).await.body["rules"],
-        before_failed_replace
-    );
-    let failed_receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM holotes.command_receipts WHERE operation='import_rules' AND idempotency_key=$1")
-        .bind(replace_key).fetch_one(migration).await.unwrap();
-    assert_eq!(failed_receipts, 0);
+    assert_eq!(rule_import_state(migration).await, before_failed_replace);
     sqlx::query("ALTER TABLE holotes.audit_events DROP CONSTRAINT fixture_reject_rules_import")
         .execute(migration)
         .await
